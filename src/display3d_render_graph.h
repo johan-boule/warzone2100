@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include "lib/ivis_opengl/render_graph/pipeline_prewarm.h"
+
 #ifndef GLM_ENABLE_EXPERIMENTAL
 	#define GLM_ENABLE_EXPERIMENTAL
 #endif
@@ -62,3 +64,6 @@ void display3d_recordSceneOverlays(const gfx_api::RenderPassContext& passCtx);
 void display3d_recordSceneDebugOverlays(const gfx_api::RenderPassContext& passCtx);
 
 void registerInGame3DRecordFuncs(gfx_api::RecordFuncTable& table);
+/// The pipelines the in-game 3D passes may bind with the current options - the world, the post effects, the overlays on
+/// the world - for building them ahead (`CachedRenderGraph::prewarmJob`, game_pipeline_prewarm.h)
+void registerInGame3DPassPipelines(gfx_api::PassPipelineTable& table);

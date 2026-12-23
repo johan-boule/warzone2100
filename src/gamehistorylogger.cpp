@@ -25,6 +25,7 @@
 #include "lib/framework/file.h"
 #include "lib/netplay/netplay.h"
 #include "objmem.h"
+#include "droid.h"
 #include "loop.h"
 #include "power.h"
 #include "multiint.h"
@@ -38,7 +39,7 @@
 #include <string>
 #include <tuple>
 
-constexpr size_t CurrentGameLogOutputJSONVersion = 12;
+constexpr size_t CurrentGameLogOutputJSONVersion = 13;
 
 GameStoryLogger::AIPlayerAttributes::AIPlayerAttributes()
 : difficulty(-1)
@@ -81,15 +82,17 @@ static uint32_t countAllStructures(uint32_t player)
 	return total;
 }
 
-static std::tuple<uint32_t, uint32_t> getDroidHPPercentageAndExperience(uint32_t player)
+// The units' HP percentage (on average), experience (in sum), and value (their power cost)
+static std::tuple<uint32_t, uint32_t, uint64_t> getDroidHPPercentageExperienceAndValue(uint32_t player)
 {
 	if (player >= MAX_PLAYERS)
 	{
-		return std::tuple<uint32_t, uint32_t>(0, 0);
+		return std::tuple<uint32_t, uint32_t, uint64_t>(0, 0, 0);
 	}
 
 	uint64_t totalHP = 0;
 	uint64_t totalExp = 0;
+	uint64_t totalValue = 0;
 	uint64_t numDroids = 0;
 	for (const DROID *psDroid : gameWorld.objects.droids[player])
 	{
@@ -102,9 +105,10 @@ static std::tuple<uint32_t, uint32_t> getDroidHPPercentageAndExperience(uint32_t
 			totalHP += static_cast<uint64_t>(100.0 / (double)psDroid->originalBody * (double)psDroid->body);
 		}
 		totalExp += static_cast<uint64_t>((double)psDroid->experience / 65536.0);
+		totalValue += calcDroidPower(psDroid);
 		numDroids++;
 	}
-	return std::tuple<uint32_t, uint32_t>((numDroids > 0) ? static_cast<uint32_t>(totalHP / numDroids) : 0, static_cast<uint32_t>(totalExp));
+	return std::tuple<uint32_t, uint32_t, uint64_t>((numDroids > 0) ? static_cast<uint32_t>(totalHP / numDroids) : 0, static_cast<uint32_t>(totalExp), totalValue);
 }
 
 static uint32_t getNumOilRigs(uint32_t player)
@@ -262,12 +266,17 @@ static nlohmann::json convertToOutputJSON(const GameStoryLogger::GameFrame& fram
 		nlohmann::json j = nlohmann::json::object();
 		// fixed player data
 		j["name"] = f.name;
+		if (f.nameTag >= 2)
+		{
+			j["nametag"] = f.nameTag;
+		}
 		j["position"] = f.position;
 		j["index"] = idx;
 		j["team"] = f.team;
 		j["colour"] = f.colour;
 		j["faction"] = f.faction;
 		j["publicKey"] = f.publicKey;
+		j["oldPublicKey"] = f.oldPublicKey;
 		if (f.aiPlayerAttr.has_value())
 		{
 			j["ai"] = f.aiPlayerAttr.value();
@@ -293,6 +302,7 @@ static nlohmann::json convertToOutputJSON(const GameStoryLogger::GameFrame& fram
 		j[mapPlayerDataOutputName("recentPowerWon", naming)] = p.recentPowerWon;
 		j[mapPlayerDataOutputName("recentResearchPotential", naming)] = p.recentResearchPotential;
 		j[mapPlayerDataOutputName("recentResearchPerformance", naming)] = p.recentResearchPerformance;
+		j[mapPlayerDataOutputName("armyValue", naming)] = p.armyValue;
 		j[mapPlayerDataOutputName("usertype", naming)] = mapPlayerUserTypeOutputValue(p.usertype, naming);
 
 		if (p.playerLeftGameTime.has_value())
@@ -389,12 +399,18 @@ void GameStoryLogger::logStartGame()
 	for (int i = 0; i < game.maxPlayers; i++)
 	{
 		FixedPlayerAttributes playerAttrib;
-		playerAttrib.name = (strlen(NetPlay.players[i].name) == 0) ? "" : getPlayerName(i);
+		if (strlen(NetPlay.players[i].name) != 0)
+		{
+			playerAttrib.name = getPlayerNameUntagged(i, playerAttrib.nameTag);
+		}
 		playerAttrib.position = NetPlay.players[i].position;
 		playerAttrib.team = NetPlay.players[i].team;
 		playerAttrib.colour = NetPlay.players[i].colour;
 		playerAttrib.faction = NetPlay.players[i].faction;
-		playerAttrib.publicKey = base64Encode(getOutputPlayerIdentity(i).toBytes(EcKey::Public));
+		const Identity& identity = getOutputPlayerIdentity(i);
+		playerAttrib.publicKey = identity.idText();
+		const IdentityId oldId = identity.continuedOldId();
+		playerAttrib.oldPublicKey = (oldId.empty()) ? std::string() : base64Encode(oldId);
 		playerAttrib.slotWasOccupied = NetPlay.players[i].allocated || NetPlay.players[i].ai >= 0; // a human or an AI (open / closed slots have ai < 0)
 
 		if (NetPlay.players[i].ai >= 0 && NetPlay.players[i].ai != AI_CUSTOM)
@@ -557,9 +573,10 @@ GameStoryLogger::GameFrame GameStoryLogger::genCurrentFrame() const
 		playerStats.researchComplete = mStats.recentResearchComplete;
 		playerStats.power = getPower(i);
 		playerStats.score = static_cast<int32_t>(mStats.recentScore);
-		auto hpAndSummExp = getDroidHPPercentageAndExperience(i);
-		playerStats.hp = std::get<0>(hpAndSummExp);
-		playerStats.summExp = std::get<1>(hpAndSummExp);
+		auto droidTotals = getDroidHPPercentageExperienceAndValue(i);
+		playerStats.hp = std::get<0>(droidTotals);
+		playerStats.summExp = std::get<1>(droidTotals);
+		playerStats.armyValue = std::get<2>(droidTotals);
 		playerStats.oilRigs = getNumOilRigs(i);
 		playerStats.recentPowerLost = mStats.recentPowerLost;
 		playerStats.recentDroidPowerLost = mStats.recentDroidPowerLost;
@@ -626,14 +643,24 @@ nlohmann::ordered_json GameStoryLogger::genEndOfGameReport(OutputKey key, Output
 	return report;
 }
 
+std::string GameStoryLogger::FixedPlayerAttributes::shownName() const
+{
+	return playerNameWithTag(name, nameTag);
+}
+
 inline void to_json(nlohmann::json& j, const GameStoryLogger::FixedPlayerAttributes& p) {
 	j = nlohmann::json::object();
 	j["name"] = p.name;
+	if (p.nameTag >= 2)
+	{
+		j["nametag"] = p.nameTag;
+	}
 	j["position"] = p.position;
 	j["team"] = p.team;
 	j["colour"] = p.colour;
 	j["faction"] = p.faction;
 	j["publicKey"] = p.publicKey;
+	j["oldPublicKey"] = p.oldPublicKey;
 	j["slotWasOccupied"] = p.slotWasOccupied;
 
 	if (p.aiPlayerAttr.has_value())
@@ -644,11 +671,13 @@ inline void to_json(nlohmann::json& j, const GameStoryLogger::FixedPlayerAttribu
 
 inline void from_json(const nlohmann::json& j, GameStoryLogger::FixedPlayerAttributes& p) {
 	p.name = j.at("name").get<std::string>();
+	p.nameTag = (j.contains("nametag")) ? j.at("nametag").get<uint8_t>() : 0;
 	p.position = j.at("position").get<int32_t>();
 	p.team = j.at("team").get<int32_t>();
 	p.colour = j.at("colour").get<int32_t>();
 	p.faction = static_cast<FactionID>(j.at("faction").get<uint8_t>());
 	p.publicKey = j.at("publicKey").get<std::string>();
+	p.oldPublicKey = (j.contains("oldPublicKey")) ? j.at("oldPublicKey").get<std::string>() : std::string();
 
 	// older saves lack this key - fall back to treating any named slot as occupied
 	p.slotWasOccupied = !p.name.empty();
@@ -687,6 +716,7 @@ inline void to_json(nlohmann::json& j, const GameStoryLogger::GameFrame::PlayerS
 	j["recentPowerWon"] = p.recentPowerWon;
 	j["recentResearchPotential"] = p.recentResearchPotential;
 	j["recentResearchPerformance"] = p.recentResearchPerformance;
+	j["armyValue"] = p.armyValue;
 	j["usertype"] = p.usertype;
 	if (p.playerLeftGameTime.has_value())
 	{
@@ -715,6 +745,7 @@ inline void from_json(const nlohmann::json& j, GameStoryLogger::GameFrame::Playe
 	p.recentPowerWon = j.at("recentPowerWon").get<uint64_t>();
 	p.recentResearchPotential = j.at("recentResearchPotential").get<uint64_t>();
 	p.recentResearchPerformance = j.at("recentResearchPerformance").get<uint64_t>();
+	p.armyValue = j.at("armyValue").get<uint64_t>();
 	p.usertype = j.at("usertype").get<std::string>();
 
 	p.playerLeftGameTime = nullopt;

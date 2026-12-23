@@ -28,8 +28,11 @@
 
 #include "lib/framework/frame.h"
 #include "lib/framework/input.h"
+#include "lib/framework/touch_input.h"
 #include "lib/framework/gamepad_input.h"
 #include "input/gamepadbindings.h"
+#include "input/touchbindings.h"
+#include "input/touchfeedback.h"
 #include "lib/framework/strres.h"
 #include "lib/ivis_opengl/piestate.h"
 #include "lib/ivis_opengl/pietypes.h"
@@ -37,11 +40,13 @@
 #include "lib/framework/fixedpoint.h"
 #include "lib/framework/wzapp.h"
 #include "lib/widget/virtualkeyboard.h"
-#include "profiling.h"
+#include "lib/widget/widget.h"
+#include "lib/framework/profiling.h"
 
 #include "action.h"
 #include "display.h"
 #include "uiobjectrefs.h"
+#include "worldpoint.h"
 #include "ordersource.h"
 #include "droid.h"
 #include "fpath.h"
@@ -91,6 +96,7 @@
 #include "main.h"
 #include "game_world.h"
 #include "cameratrace.h"
+#include "hud/hudsettings.h"
 
 InputManager gInputManager;
 KeyFunctionConfiguration gKeyFuncConfig;
@@ -118,7 +124,7 @@ int scrollDirUpDown = 0;
 # define DEFAULT_EDGE_SCROLL_OUTSIDE_WINDOW true
 #endif
 
-static bool	buildingDamaged(STRUCTURE *psStructure);
+static bool	buildingDamaged(const STRUCTURE *psStructure);
 static bool	repairDroidSelected(const WorldObjectState& objState, UDWORD player);
 static bool vtolDroidSelected(const WorldObjectState& objState, UDWORD player);
 static bool	anyDroidSelected(const WorldObjectState& objState, UDWORD player);
@@ -132,17 +138,15 @@ optional<MOUSE_KEY_CODE> rotateMouseKey = MOUSE_RMB;
 optional<MOUSE_KEY_CODE> panMouseKey = nullopt;
 static bool bPinchToZoomTouchGesture = true;
 static bool bPanTouchGesture = true;
+static bool bTwistToRotateTouchGesture = true;
 static bool bDrawShadows = true;
 static bool bEdgeScrollOutsideWindowBounds = DEFAULT_EDGE_SCROLL_OUTSIDE_WINDOW;
 static SELECTION_TYPE	establishSelection(UDWORD selectedPlayer);
-static void	dealWithLMB();
-static void	dealWithLMBDClick();
-static void	dealWithRMB();
+static void	dealWithLMB(const WorldPoint &at, BASE_OBJECT *psClickedOn, const ClickModifiers &modifiers, bool rightClickOrders);
+static void	dealWithLMBDClick(BASE_OBJECT *psClickedOn);
+static void	dealWithRMB(const WorldPoint &at, BASE_OBJECT *psClickedOn, const ClickModifiers &modifiers, bool rightClickOrders);
 static void	handleDeselectionClick();
 static bool	mouseInBox(SDWORD x0, SDWORD y0, SDWORD x1, SDWORD y1);
-static FLAG_POSITION *findMouseDeliveryPoint();
-
-void finishDeliveryPosition();
 
 static UDWORD	currentFrame;
 static UDWORD StartOfLastFrame;
@@ -159,7 +163,6 @@ static double	scrollRemainderZ = 0.0;      ///< sub-unit scroll movement along z
 static Vector2i	scrollLastCommitted(0, 0);   ///< camera position after the last scroll step
 static bool	scrollStepPending = false;   ///< next scroll step uses a dt of 0 (set by resetScroll())
 static UDWORD	scrollLastFrame = UDWORD_MAX; ///< frame number of the last scroll step
-static bool	mouseOverConsole = false;
 static bool	ignoreOrder = false;
 static bool	ignoreRMBC	= true;
 static DROID	*psSelectedVtol;
@@ -422,6 +425,16 @@ bool getPanTouchGesture()
 	return bPanTouchGesture;
 }
 
+bool getTwistToRotateTouchGesture()
+{
+	return bTwistToRotateTouchGesture;
+}
+
+void setTwistToRotateTouchGesture(bool enabled)
+{
+	bTwistToRotateTouchGesture = enabled;
+}
+
 void setPanTouchGesture(bool enabled)
 {
 	bPanTouchGesture = enabled;
@@ -498,13 +511,17 @@ void processInput()
 
 	ignoreRMBC = false;
 
+	// (the ground the last frame picked was under the touch, not under the mouse cursor)
+	if (inputMouseTookOverPointer())
+	{
+		locateMouseNow();
+	}
+
 	const bool mOverConstruction = CoordInBuild(mouseX(), mouseY());
 	const bool mouseIsOverScreenOverlayChild = isMouseOverScreenOverlayChild(mouseX(), mouseY());
 
 	if (!mouseIsOverScreenOverlayChild)
 	{
-		mouseOverConsole = mouseOverHistoryConsoleBox();
-
 		/* Process all of our key mappings */
 		if (mOverConstruction)
 		{
@@ -528,20 +545,60 @@ void processInput()
 
 	if (!isInTextInputMode())
 	{
-		const bool allowMouseWheelEvents = !mouseIsOverScreenOverlayChild && !mouseOverConsole && !mOverConstruction && !gestureActive;
+		// A widget that scrolls with the wheel, like the console history, keeps it from zooming the camera
+		const bool allowMouseWheelEvents = !mouseIsOverScreenOverlayChild && !isMouseOverWheelScrollConsumingWidget() && !mOverConstruction && !gestureActive;
 		gInputManager.processMappings(allowMouseWheelEvents);
 		gamepadProcessBindings();
 	}
-	/* Allow the user to clear the (Active) console if need be */
-	if (!mouseIsOverScreenOverlayChild && mouseOverConsoleBox() && mousePressed(MOUSE_LMB))
-	{
-		clearActiveConsole();
-	}
+	touchProcessWorldBindings();
 }
 
 static bool OverRadarAndNotDragging()
 {
 	return isMouseOverRadar() && dragBox3D.status != DRAG_DRAGGING && wallDrag.status != DRAG_DRAGGING;
+}
+
+void worldSelectionBoxDrag(int x1, int y1, int x2, int y2)
+{
+	dragBox3D.x1 = x1;
+	dragBox3D.y1 = y1;
+	dragBox3D.x2 = x2;
+	dragBox3D.y2 = y2;
+	dragBox3D.status = DRAG_DRAGGING;
+}
+
+static void finishSelectionBox(int x, int y, const ClickModifiers &modifiers, SELECTION_TYPE selection)
+{
+	/* Only clear if shift isn't down - this is for the drag selection box for units*/
+	if (!modifiers.add && wallDrag.status == DRAG_INACTIVE)
+	{
+		clearSelection();
+	}
+	dragBox3D.status = DRAG_RELEASED;
+	dragBox3D.x2 = x;
+	dragBox3D.y2 = y;
+	// (the units in the box are selected as it is next drawn)
+	dragBox3D.modifiers = modifiers;
+	if (selection == SC_DROID_DEMOLISH && modifiers.add)
+	{
+		handleAreaDemolition();
+	}
+}
+
+void worldSelectionBoxEnd(int x, int y, const ClickModifiers &modifiers)
+{
+	if (dragBox3D.status == DRAG_DRAGGING)
+	{
+		finishSelectionBox(x, y, modifiers, establishSelection(selectedPlayer));
+	}
+}
+
+void worldSelectionBoxCancel()
+{
+	if (dragBox3D.status == DRAG_DRAGGING)
+	{
+		dragBox3D.status = DRAG_INACTIVE;
+	}
 }
 
 static void CheckFinishedDrag(SELECTION_TYPE selection)
@@ -565,18 +622,7 @@ static void CheckFinishedDrag(SELECTION_TYPE selection)
 				}
 			}
 
-			/* Only clear if shift isn't down - this is for the drag selection box for units*/
-			if (!ctrlShiftDown() && wallDrag.status == DRAG_INACTIVE)
-			{
-				clearSelection();
-			}
-			dragBox3D.status = DRAG_RELEASED;
-			dragBox3D.x2 = mouseX();
-			dragBox3D.y2 = mouseY();
-			if (selection == SC_DROID_DEMOLISH && ctrlShiftDown())
-			{
-				handleAreaDemolition();
-			}
+			finishSelectionBox(mouseX(), mouseY(), ClickModifiers::fromKeyboard(), selection);
 		}
 		else
 		{
@@ -611,7 +657,7 @@ static void handleAreaDemolition()
 		if (psObj->type == OBJ_STRUCTURE && psObj->player == selectedPlayer)
 		{
 			// add demolish order to queue for every selected unit
-			orderSelectedObjAdd(selectedPlayer, (BASE_OBJECT *)psObj, true);
+			orderSelectedObjAdd(selectedPlayer, (BASE_OBJECT *)psObj, ClickModifiers::fromKeyboard());
 		}
 	}
 }
@@ -675,15 +721,15 @@ static void HandleDrag()
 {
 	UDWORD dragX = 0, dragY = 0;
 
-	if (mouseDrag(MOUSE_LMB, &dragX, &dragY) && !isMouseOverRadar() && !mouseDown(MOUSE_RMB))
+	if (mouseDrag(MOUSE_LMB, &dragX, &dragY) && !mouseDown(MOUSE_RMB))
 	{
-		dragBox3D.x1 = dragX;
-		dragBox3D.x2 = mouseX();
-		dragBox3D.y1 = dragY;
-		dragBox3D.y2 = mouseY();
-		dragBox3D.status = DRAG_DRAGGING;
+		// A box already being dragged follows the pointer over the radar too
+		if (!isMouseOverRadar() || dragBox3D.status == DRAG_DRAGGING)
+		{
+			worldSelectionBoxDrag(dragX, dragY, mouseX(), mouseY());
+		}
 
-		if (buildState == BUILD3D_VALID && canLineBuild())
+		if (!isMouseOverRadar() && buildState == BUILD3D_VALID && canLineBuild())
 		{
 			wallDrag.pos2 = mousePos;
 			wallDrag.status = DRAG_DRAGGING;
@@ -826,13 +872,113 @@ static void updateGamepadCursorMagnet()
 	}
 }
 
-/// Mints an order source for the click event currently being dispatched. The record carries the cursor
-/// position at the time the event was consumed, in screen space and as this frame's screen->world pick.
-static OrderSource pointerOrderSource()
+OrderSource pointerOrderSource(const WorldPoint &at, bool viaTouch)
 {
-	return OrderSource::pointer(mintPointerEventInfo(mouseX(), mouseY(),
-	                                               pie_GetVideoBufferWidth(), pie_GetVideoBufferHeight(),
-	                                               mousePos.x, mousePos.y));
+	const Vector2i ground = at.ground().value_or(Vector2i(-1, -1));
+	InputEventInfo info = mintPointerEventInfo(at.screen().x, at.screen().y,
+	                                           pie_GetVideoBufferWidth(), pie_GetVideoBufferHeight(),
+	                                           ground.x, ground.y);
+	info.viaTouch = viaTouch;
+	return OrderSource::pointer(info);
+}
+
+void worldPrimaryAction(const WorldPoint &at, BASE_OBJECT *target, const ClickModifiers &modifiers, bool rightClickOrders)
+{
+	if (rightClickOrders)
+	{
+		dealWithRMB(at, target, modifiers, rightClickOrders);
+	}
+	else
+	{
+		if (!bMultiPlayer && establishSelection(selectedPlayer) == SC_DROID_SUPERTRANSPORTER)
+		{
+			// Never, *ever* let user control the transport in SP games--it breaks the scripts!
+			ASSERT(game.type == LEVEL_TYPE::CAMPAIGN, "Game type was set incorrectly!");
+		}
+		else
+		{
+			dealWithLMB(at, target, modifiers, rightClickOrders);
+		}
+	}
+}
+
+void worldSecondaryAction(const WorldPoint &at, BASE_OBJECT *target, const ClickModifiers &modifiers, bool rightClickOrders)
+{
+	dragBox3D.status = DRAG_INACTIVE;
+	// Pretty sure we wan't set walldrag status here aswell.
+	wallDrag.status = DRAG_INACTIVE;
+	if (rightClickOrders)
+	{
+		dealWithLMB(at, target, modifiers, rightClickOrders);
+	}
+	else
+	{
+		dealWithRMB(at, target, modifiers, rightClickOrders);
+	}
+	// Why?
+	if (getWarCamStatus())
+	{
+		camToggleStatus();
+	}
+}
+
+void worldDoubleAction(BASE_OBJECT *target)
+{
+	dealWithLMBDClick(target);
+}
+
+// The player's own object under a still pen tip on the 3D view, if nothing else (ex. placing a building) uses the
+// press
+static BASE_OBJECT *penHoldTarget(const PenTipPress &press)
+{
+	if (press.travel > inputTouchGestureTunables().slop || selectedPlayer >= MAX_PLAYERS
+	    || buildState != BUILD3D_NONE || tryingToGetLocation() || dragBox3D.status == DRAG_DRAGGING
+	    || wallDrag.status != DRAG_INACTIVE || rotActive || panActive || bDisplayMultiJoiningStatus
+	    || (radarVisible() && CoordInRadar(mouseX(), mouseY())) || isMouseOverScreenOverlayChild(mouseX(), mouseY())
+	    || widgPointerHitTest(psWScreen, mouseX(), mouseY()))
+	{
+		return nullptr;
+	}
+	BASE_OBJECT *target = objectAt(WorldPoint::pointer());
+	if (target == nullptr || target->player != selectedPlayer || (target->type != OBJ_DROID && target->type != OBJ_STRUCTURE))
+	{
+		return nullptr;
+	}
+	return target;
+}
+
+// A pen tip held still on the player's own object acts as a right-click, for pens without a barrel button. The left
+// press is then cancelled.
+static void processPenHold()
+{
+	static bool armed = false;
+	const optional<PenTipPress> press = inputPenTipPress();
+	BASE_OBJECT *target = press.has_value() ? penHoldTarget(press.value()) : nullptr;
+	if (target == nullptr)
+	{
+		if (armed)
+		{
+			touchFeedbackEnded();
+			armed = false;
+		}
+		return;
+	}
+	const TouchGestureTunables &tunables = inputTouchGestureTunables();
+	if (press->heldMs >= tunables.longPressDelayMs)
+	{
+		touchFeedbackEnded();
+		armed = false;
+		inputPenCancelTipPress();
+		const WorldPoint at = WorldPoint::pointer();
+		OrderSourceScope orderScope(pointerOrderSource(at, false));
+		worldSecondaryAction(at, target, ClickModifiers::fromKeyboard(), bEffectiveRightClickOrders);
+		return;
+	}
+	if (!armed && press->heldMs >= tunables.armDelayMs)
+	{
+		touchFeedbackPenArmed(static_cast<float>(mouseX()), static_cast<float>(mouseY()), press->heldMs, tunables.longPressDelayMs);
+		armed = true;
+	}
 }
 
 //don't want to do any of these whilst in the Intelligence Screen
@@ -855,10 +1001,27 @@ void processMouseClickInput()
 	if (gestureActive)
 	{
 		// clear certain mouse input state if gesture is active, and skip processing
-		kill3DBuilding();
-		cancelDeliveryRepos();
+		// (a building or delivery point being placed by touch stays while the fingers move the camera)
+		if (inputActiveSource() != InputSource::Touch)
+		{
+			kill3DBuilding();
+			cancelDeliveryRepos();
+		}
 		return;
 	}
+
+	if (inputActiveSource() == InputSource::Touch)
+	{
+		// Fingers on the 3D view act through the touch bindings, and one that landed on the UI doesn't act on it
+		return;
+	}
+
+	if (inputPenEraserPressed() && !isMouseOverScreenOverlayChild(mouseX(), mouseY()))
+	{
+		worldDeselect();
+	}
+
+	processPenHold();
 
 	ignoreOrder = CheckFinishedFindPosition();
 
@@ -874,52 +1037,25 @@ void processMouseClickInput()
 		return;
 	}
 
-	if (mouseReleased(MOUSE_LMB) && !OverRadar && dragBox3D.status != DRAG_RELEASED && !ignoreOrder && !mouseOverConsole && !bDisplayMultiJoiningStatus)
+	if (mouseReleased(MOUSE_LMB) && !OverRadar && dragBox3D.status != DRAG_RELEASED && !ignoreOrder && !bDisplayMultiJoiningStatus)
 	{
-		OrderSourceScope orderScope(pointerOrderSource());
-		if (bEffectiveRightClickOrders)
-		{
-			dealWithRMB();
-		}
-		else
-		{
-			if (!bMultiPlayer && establishSelection(selectedPlayer) == SC_DROID_SUPERTRANSPORTER)
-			{
-				// Never, *ever* let user control the transport in SP games--it breaks the scripts!
-				ASSERT(game.type == LEVEL_TYPE::CAMPAIGN, "Game type was set incorrectly!");
-			}
-			else
-			{
-				dealWithLMB();
-			}
-		}
+		const WorldPoint at = WorldPoint::pointer();
+		OrderSourceScope orderScope(pointerOrderSource(at, false));
+		worldPrimaryAction(at, objectAt(at), ClickModifiers::fromKeyboard(), bEffectiveRightClickOrders);
 	}
 
 	if (mouseDClicked(MOUSE_LMB))
 	{
-		OrderSourceScope orderScope(pointerOrderSource());
-		dealWithLMBDClick();
+		const WorldPoint at = WorldPoint::pointer();
+		OrderSourceScope orderScope(pointerOrderSource(at, false));
+		worldDoubleAction(objectAt(at));
 	}
 
 	if (mouseReleased(MOUSE_RMB) && !rotActive && !panActive && !ignoreRMBC)
 	{
-		OrderSourceScope orderScope(pointerOrderSource());
-		dragBox3D.status = DRAG_INACTIVE;
-		// Pretty sure we wan't set walldrag status here aswell.
-		wallDrag.status = DRAG_INACTIVE;
-		if (bEffectiveRightClickOrders)
-		{
-			dealWithLMB();
-		}
-		else
-		{
-			dealWithRMB();
-		}
-		// Why?
-		if (getWarCamStatus())
-		{
-			camToggleStatus();
-		}
+		const WorldPoint at = WorldPoint::pointer();
+		OrderSourceScope orderScope(pointerOrderSource(at, false));
+		worldSecondaryAction(at, objectAt(at), ClickModifiers::fromKeyboard(), bEffectiveRightClickOrders);
 	}
 
 	/* Right mouse click kills a building placement */
@@ -1193,55 +1329,151 @@ void processMouseClickInput()
 	updateGamepadCursorMagnet();
 }
 
+// Zooms the camera by a pinch scale (> 1 when the fingers spread, which zooms in)
+static void cameraZoomByScale(float scale)
+{
+	float startingDistance = viewDistanceAnimation.isActive() ? viewDistanceAnimation.getFinalData() : getViewDistance();
+	float target = std::max<float>(startingDistance, 100.f) / scale;
+
+	target = std::clamp(target, static_cast<float>(MINDISTANCE), static_cast<float>((!NETisReplay()) ? MAXDISTANCE : MAXDISTANCE_REPLAY));
+
+	animateToViewDistance(target, 0);
+	updateViewDistanceAnimation();
+}
+
+// Moves the camera so the view follows a drag of (dx, dy) logical pixels
+static void cameraPanByScreenDelta(double dx, double dy)
+{
+	const double panZoomFactor = 1.0 + ((getViewDistance() - MINDISTANCE) / static_cast<double>(MAXDISTANCE - MINDISTANCE));
+
+	const double worldDeltaX = dx * panZoomFactor;
+	const double worldDeltaY = dy * panZoomFactor;
+
+	const double rot = static_cast<double>(-playerPos.r.y) * (M_PI / 32768.0);
+	playerPos.p.x -= static_cast<int>(cos(rot) * worldDeltaX - sin(rot) * worldDeltaY);
+	playerPos.p.z -= static_cast<int>(sin(rot) * worldDeltaX + cos(rot) * worldDeltaY);
+
+	setWarCamActive(false); // Don't let this thing override the user trying to scroll.
+	CheckScrollLimits(gameWorld.map);
+}
+
+void cameraDragGround(float fromX, float fromY, float toX, float toY)
+{
+	SDWORD fromTileX = -1, fromTileY = -1, toTileX = -1, toTileY = -1;
+	Vector2i fromWorld(0, 0), toWorld(0, 0);
+	screenCoordToWorld(Vector2i(static_cast<int>(fromX), static_cast<int>(fromY)), fromWorld, fromTileX, fromTileY);
+	screenCoordToWorld(Vector2i(static_cast<int>(toX), static_cast<int>(toY)), toWorld, toTileX, toTileY);
+	if (fromTileX < 0 || toTileX < 0)
+	{
+		// (off the terrain)
+		cameraPanByScreenDelta(toX - fromX, toY - fromY);
+		return;
+	}
+	playerPos.p.x -= toWorld.x - fromWorld.x;
+	playerPos.p.z -= toWorld.y - fromWorld.y;
+	setWarCamActive(false);
+	CheckScrollLimits(gameWorld.map);
+}
+
+Vector2i cameraMoveTo(Vector2i world)
+{
+	playerPos.p.x = world.x;
+	playerPos.p.z = world.y;
+	setWarCamActive(false);
+	CheckScrollLimits(gameWorld.map);
+	return Vector2i(playerPos.p.x, playerPos.p.z);
+}
+
+// While a touchscreen transform goes on, the ground that was under the fingers' focal point when it began stays under
+// it (or under where it began, with the two-finger pan off)
+static nonstd::optional<Vector2i> transformAnchor;
+static Vector2f transformStartFocal(0.f, 0.f);
+static Vector2f transformFocal(0.f, 0.f);
+
+// Pans so the anchor is under the focal point again. The ground comes from the last drawn frame, so the next frame
+// corrects what this frame's zoom and turn move.
+static void keepTransformAnchorUnderFocal()
+{
+	const Vector2f focal = bPanTouchGesture ? transformFocal : transformStartFocal;
+	const auto ground = WorldPoint::at(Vector2i(static_cast<int>(focal.x), static_cast<int>(focal.y))).ground();
+	if (!transformAnchor.has_value() || !ground.has_value())
+	{
+		return;
+	}
+	playerPos.p.x += transformAnchor->x - ground->x;
+	playerPos.p.z += transformAnchor->y - ground->y;
+	setWarCamActive(false);
+	CheckScrollLimits(gameWorld.map);
+}
+
 void processGestureInput()
 {
 	// don't want to process gestures whilst in the Intelligence Screen
-	if (InGameOpUp || bDisplayMultiJoiningStatus)
+	if (InGameOpUp || bDisplayMultiJoiningStatus || !inputCanDriveGame())
 	{
+		transformAnchor.reset();
+		gestureActive = false;
 		return;
 	}
 
 	bool processedGesture = false;
-
-	// consume pinch gesture updates
-	if (auto pinchScaleUpdate = consumePinchGestureScaleUpdate())
+	auto update = consumeTouchTransform(TouchRoute::World);
+	if (update.has_value() && update->began)
 	{
-		if (bPinchToZoomTouchGesture)
-		{
-			if (pinchScaleUpdate.value() != 1.0f)
-			{
-				float startingDistance = viewDistanceAnimation.isActive() ? viewDistanceAnimation.getFinalData() : getViewDistance();
-				float target = std::max<float>(startingDistance, 100.f) * pinchScaleUpdate.value();
-
-				target = std::clamp(target, static_cast<float>(MINDISTANCE), static_cast<float>((!NETisReplay()) ? MAXDISTANCE : MAXDISTANCE_REPLAY));
-
-				animateToViewDistance(target, 0);
-				updateViewDistanceAnimation();
-			}
-			processedGesture = true;
-		}
+		// (an earlier transform cut short may have left its anchor)
+		transformAnchor.reset();
 	}
-
-	// consume pan gesture updates
-	if (auto panDeltaUpdate = consumePanGestureDeltaUpdate())
+	if (update.has_value() && update->fromTouchscreen)
 	{
-		if (bPanTouchGesture)
+		const TouchTransform &transform = update->transform;
+		const bool changed = transform.scale != 1.f || transform.rotate != 0.f || transform.translateX != 0.f || transform.translateY != 0.f;
+		if (changed)
 		{
-			if (panDeltaUpdate.value().deltaX != 0.f || panDeltaUpdate.value().deltaY != 0.f)
+			if (!transformAnchor.has_value())
 			{
-				const double panZoomFactor = 1.0 + ((getViewDistance() - MINDISTANCE) / static_cast<double>(MAXDISTANCE - MINDISTANCE));
-
-				const double worldDeltaX = panDeltaUpdate.value().deltaX * panZoomFactor;
-				const double worldDeltaY = panDeltaUpdate.value().deltaY * panZoomFactor;
-
-				const double rot = static_cast<double>(-playerPos.r.y) * (M_PI / 32768.0);
-				playerPos.p.x -= static_cast<int>(cos(rot) * worldDeltaX - sin(rot) * worldDeltaY);
-				playerPos.p.z -= static_cast<int>(sin(rot) * worldDeltaX + cos(rot) * worldDeltaY);
-
-				setWarCamActive(false); // Don't let this thing override the user trying to scroll.
-				CheckScrollLimits(gameWorld.map);
+				// (where the fingers were before this change)
+				transformStartFocal = Vector2f(transform.focalX - transform.translateX, transform.focalY - transform.translateY);
+				const Vector2i start(static_cast<int>(transformStartFocal.x), static_cast<int>(transformStartFocal.y));
+				transformAnchor = WorldPoint::at(start).ground();
 			}
-
+			transformFocal = Vector2f(transform.focalX, transform.focalY);
+		}
+		if (bPinchToZoomTouchGesture && transform.scale != 1.0f && transform.scale > 0.f)
+		{
+			cameraZoomByScale(transform.scale);
+		}
+		if (bTwistToRotateTouchGesture && transform.rotate != 0.f)
+		{
+			// The world turns with the fingers
+			cameraRotate(static_cast<int>(transform.rotate * (32768.0f / static_cast<float>(M_PI))), 0);
+			setWarCamActive(false);
+		}
+		if (transformAnchor.has_value())
+		{
+			keepTransformAnchorUnderFocal();
+		}
+		else if (bPanTouchGesture && (transform.translateX != 0.f || transform.translateY != 0.f))
+		{
+			// (no terrain under the fingers yet)
+			cameraPanByScreenDelta(transform.translateX, transform.translateY);
+		}
+		processedGesture = bPinchToZoomTouchGesture || bTwistToRotateTouchGesture || bPanTouchGesture;
+	}
+	else
+	{
+		if (transformAnchor.has_value())
+		{
+			keepTransformAnchorUnderFocal();
+			transformAnchor.reset();
+		}
+		if (update.has_value() && !update->fromTouchscreen && bPinchToZoomTouchGesture)
+		{
+			// A trackpad pinch carries only a scale
+			const TouchTransform &transform = update->transform;
+			if (transform.scale != 1.0f && transform.scale > 0.f)
+			{
+				cameraZoomByScale(transform.scale);
+			}
 			processedGesture = true;
 		}
 	}
@@ -1254,7 +1486,7 @@ static const float GAMEPAD_CAMERA_PAN_SPEED = 1200.f;
 
 void processGamepadCameraInput()
 {
-	if (InGameOpUp || bDisplayMultiJoiningStatus || !gamepadCanDriveGame())
+	if (InGameOpUp || bDisplayMultiJoiningStatus || !inputCanDriveGame())
 	{
 		return;
 	}
@@ -1350,6 +1582,16 @@ static void calcScroll(double *y, double *dydt, double accel, double decel, doub
 
 static inline bool shouldProcessEdgeScroll()
 {
+	if (inputActiveSource() == InputSource::Touch)
+	{
+		// The pointer stays where the last touch ended
+		return false;
+	}
+	if (inputLastPointerInputWasPen())
+	{
+		// Pens hover near the edges on the way to the HUD, and leave the pointer behind when lifted away
+		return false;
+	}
 	return wzMouseInWindow() || (bEdgeScrollOutsideWindowBounds && wzWindowHasFocus());
 }
 
@@ -1657,9 +1899,14 @@ void display_recordGameStartFade(const gfx_api::RenderPassContext&)
 	}
 }
 
+static bool pointInBox(Vector2i point, int x0, int y0, int x1, int y1)
+{
+	return point.x > x0 && point.x < x1 && point.y > y0 && point.y < y1;
+}
+
 static bool mouseInBox(SDWORD x0, SDWORD y0, SDWORD x1, SDWORD y1)
 {
-	return mouseX() > x0 && mouseX() < x1 && mouseY() > y0 && mouseY() < y1;
+	return pointInBox(Vector2i(mouseX(), mouseY()), x0, y0, x1, y1);
 }
 
 bool DrawnInLastFrame(int32_t frame)
@@ -1668,17 +1915,184 @@ bool DrawnInLastFrame(int32_t frame)
 }
 
 
+WorldPoint WorldPoint::at(Vector2i screen)
+{
+	SDWORD tileX = -1, tileY = -1;
+	Vector2i ground(0, 0);
+	screenCoordToWorld(screen, ground, tileX, tileY);
+	// (screenCoordToWorld() leaves the tile alone, and gives the map's corner, when no terrain is under the point)
+	return WorldPoint(screen, (tileX >= 0) ? nonstd::optional<Vector2i>(ground) : nonstd::nullopt);
+}
+
+WorldPoint WorldPoint::pointer()
+{
+	return WorldPoint(Vector2i(mouseX(), mouseY()), (mouseOverTerrain) ? nonstd::optional<Vector2i>(mousePos) : nonstd::nullopt);
+}
+
+nonstd::optional<Vector2i> WorldPoint::tile() const
+{
+	if (!groundPos.has_value())
+	{
+		return nonstd::nullopt;
+	}
+	return Vector2i(map_coord(groundPos->x), map_coord(groundPos->y));
+}
+
+// Whether an object was drawn in the last frame, so its screen position is current
+static bool drawnOnScreen(const BASE_OBJECT *psObj)
+{
+	return psObj->visibleForLocalDisplay() && DrawnInLastFrame(psObj->sDisplay.frameNumber);
+}
+
+/// Whether construction droids have work on an object: an allied structure to finish, repair or add a module
+/// to, or an oil resource
+static bool constructorWorkOn(const BASE_OBJECT *psObj)
+{
+	if (psObj->type == OBJ_FEATURE)
+	{
+		return static_cast<const FEATURE *>(psObj)->psStats->subType == FEAT_OIL_RESOURCE;
+	}
+	if (psObj->type != OBJ_STRUCTURE || psObj->player >= MAX_PLAYERS || !aiCheckAlliances(selectedPlayer, psObj->player))
+	{
+		return false;
+	}
+	const STRUCTURE *psStruct = static_cast<const STRUCTURE *>(psObj);
+	return psStruct->status == SS_BEING_BUILT || buildingDamaged(psStruct)
+		|| (nextModuleToBuild(psStruct, -1) > 0 && moduleAvailableToPlayer(psStruct, selectedPlayer));
+}
+
+BASE_OBJECT *worldTouchTargetAt(const WorldPoint &at, int radius)
+{
+	if (BASE_OBJECT *exact = objectAt(at))
+	{
+		return exact;
+	}
+	if (selectedPlayer >= MAX_PLAYERS || deliveryPointAt(at.screen()) != nullptr)
+	{
+		return nullptr;
+	}
+	// With nothing selected, a near miss picks one of the player's own objects. With armed units selected, it
+	// picks an enemy, and with construction droids, something they can work on. Otherwise a near miss is a tap on
+	// the ground.
+	bool anySelected = false;
+	bool selectionArmed = false;
+	bool selectionBuilds = false;
+	for (const DROID *psDroid : gameWorld.objects.droids[selectedPlayer])
+	{
+		if (psDroid->selected)
+		{
+			anySelected = true;
+			selectionArmed = selectionArmed || psDroid->numWeaps > 0;
+			selectionBuilds = selectionBuilds || psDroid->isConstructionDroid();
+		}
+	}
+	if (anySelected && !selectionArmed && !selectionBuilds)
+	{
+		return nullptr;
+	}
+
+	const int x = at.screen().x;
+	const int y = at.screen().y;
+	// (world units per logical pixel at the point, for structures, which have no screen radius)
+	nonstd::optional<float> worldPerPixel;
+	if (at.ground().has_value())
+	{
+		if (auto beside = WorldPoint::at(Vector2i(x + radius, y)).ground())
+		{
+			const float d = static_cast<float>(glm::length(glm::vec2(*beside - *at.ground())));
+			if (d > 0.f)
+			{
+				worldPerPixel = d / static_cast<float>(radius);
+			}
+		}
+	}
+
+	BASE_OBJECT *best = nullptr;
+	float bestDistance = 0.f;
+	auto consider = [&](BASE_OBJECT *psObj, float distance) {
+		if (distance <= static_cast<float>(radius) && (best == nullptr || distance < bestDistance))
+		{
+			best = psObj;
+			bestDistance = distance;
+		}
+	};
+	// Structures and features count by the ground distance to their footprint
+	auto considerFootprint = [&](BASE_OBJECT *psObj) {
+		const StructureBounds bounds = getStructureBounds(psObj);
+		const Vector2i topLeft = world_coord(bounds.map);
+		const Vector2i bottomRight = world_coord(bounds.map + bounds.size);
+		const Vector2i g = *at.ground();
+		const float dx = static_cast<float>(std::max({topLeft.x - g.x, 0, g.x - bottomRight.x}));
+		const float dy = static_cast<float>(std::max({topLeft.y - g.y, 0, g.y - bottomRight.y}));
+		consider(psObj, std::hypot(dx, dy) / *worldPerPixel);
+	};
+	auto wanted = [&](const BASE_OBJECT *psObj) {
+		if (!drawnOnScreen(psObj))
+		{
+			return false;
+		}
+		if (!anySelected)
+		{
+			return psObj->player == selectedPlayer;
+		}
+		if (selectionArmed)
+		{
+			return psObj->player < MAX_PLAYERS && !aiCheckAlliances(selectedPlayer, psObj->player);
+		}
+		return constructorWorkOn(psObj);
+	};
+	for (int i = 0; i < MAX_PLAYERS; i++)
+	{
+		for (DROID *psDroid : gameWorld.objects.droids[i])
+		{
+			if (wanted(psDroid))
+			{
+				const float dx = static_cast<float>(psDroid->sDisplay.screenX - x);
+				const float dy = static_cast<float>(psDroid->sDisplay.screenY - y);
+				consider(psDroid, std::max(0.f, std::hypot(dx, dy) - static_cast<float>(psDroid->sDisplay.screenR)));
+			}
+		}
+		if (!worldPerPixel.has_value())
+		{
+			continue;
+		}
+		for (STRUCTURE *psStruct : gameWorld.objects.structures[i])
+		{
+			if (wanted(psStruct))
+			{
+				considerFootprint(psStruct);
+			}
+		}
+	}
+	if (selectionBuilds && !selectionArmed && worldPerPixel.has_value())
+	{
+		for (FEATURE *psFeature : gameWorld.objects.features[0])
+		{
+			if (wanted(psFeature))
+			{
+				considerFootprint(psFeature);
+			}
+		}
+	}
+	return best;
+}
+
+BASE_OBJECT *mouseTarget()
+{
+	return objectAt(WorldPoint::pointer());
+}
+
 /*
-	Returns what the mouse was clicked on. Only called if there was a mouse pressed message
-	on MOUSE_LMB. We aren't concerned here with setting selection flags - just what it
+	Returns what is at a point. We aren't concerned here with setting selection flags - just what it
 	actually was
 */
-BASE_OBJECT *mouseTarget()
+BASE_OBJECT *objectAt(const WorldPoint &at)
 {
 	BASE_OBJECT *psReturn = nullptr;
 	int dispX, dispY, dispR;
+	const auto tile = at.tile();
 
-	if (mouseTileX < 0 || mouseTileY < 0 || mouseTileX > gameWorld.map.width - 1 || mouseTileY > gameWorld.map.height - 1)
+	if (tile.has_value() && !tileOnMap(gameWorld.map, tile->x, tile->y))
 	{
 		return (nullptr);
 	}
@@ -1695,7 +2109,7 @@ BASE_OBJECT *mouseTarget()
 			// Has the droid been drawn since the start of the last frame
 			if (psDroid->visibleForLocalDisplay() && DrawnInLastFrame(psDroid->sDisplay.frameNumber))
 			{
-				if (mouseInBox(dispX - dispR, dispY - dispR, dispX + dispR, dispY + dispR))
+				if (pointInBox(at.screen(), dispX - dispR, dispY - dispR, dispX + dispR, dispY + dispR))
 				{
 					/* We HAVE clicked on droid! */
 					psReturn = (BASE_OBJECT *) psDroid;
@@ -1708,11 +2122,15 @@ BASE_OBJECT *mouseTarget()
 
 	/*	Not a droid, so maybe a structure or feature?
 		If still NULL after this then nothing */
-	psReturn = getTileOccupier(gameWorld.map, mouseTileX, mouseTileY);
+	if (!tile.has_value())
+	{
+		return nullptr;
+	}
+	psReturn = getTileOccupier(gameWorld.map, tile->x, tile->y);
 
 	if (psReturn == nullptr)
 	{
-		psReturn = getTileBlueprintStructure(mouseTileX, mouseTileY);
+		psReturn = getTileBlueprintStructure(tile->x, tile->y);
 	}
 
 	/* Send the result back - if it's null then we clicked on an area of terrain */
@@ -1725,6 +2143,8 @@ static FLAG_POSITION flagPos;
 static int flagStructId;
 static bool flagReposVarsValid;
 static bool flagReposFinished;
+// Where a tap put the delivery point being repositioned
+static nonstd::optional<Vector2i> deliveryReposAnchor;
 
 void startDeliveryPosition(FLAG_POSITION *psFlag)
 {
@@ -1756,6 +2176,7 @@ void startDeliveryPosition(FLAG_POSITION *psFlag)
 	}
 	flagReposVarsValid = true;
 	flagReposFinished = false;
+	deliveryReposAnchor.reset();
 
 	triggerEvent(TRIGGER_DELIVERY_POINT_MOVING, psStruct);
 }
@@ -1794,6 +2215,11 @@ void finishDeliveryPosition()
 	}
 	triggerEvent(TRIGGER_DELIVERY_POINT_MOVED, psStruct);
 	flagReposFinished = true;
+}
+
+bool deliveryReposInProgress()
+{
+	return flagReposVarsValid;
 }
 
 // Is there a valid delivery point repositioning going on.
@@ -1847,6 +2273,12 @@ bool deliveryReposFinished(FLAG_POSITION *psFlag)
 	return flagReposFinished;
 }
 
+void setDeliveryReposAnchor(nonstd::optional<Vector2i> ground)
+{
+	deliveryReposAnchor = ground;
+	processDeliveryRepos();
+}
+
 void processDeliveryRepos()
 {
 	if (!flagReposVarsValid)
@@ -1854,8 +2286,15 @@ void processDeliveryRepos()
 		return;
 	}
 
-	int bX = clip<int>(mouseTileX, 2, gameWorld.map.width - 3);
-	int bY = clip<int>(mouseTileY, 2, gameWorld.map.height - 3);
+	// Under touch, it stays where it is until a tap puts it somewhere, and the mouse moves it from the pointer
+	const bool touch = inputActiveSource() == InputSource::Touch;
+	if (touch && !deliveryReposAnchor.has_value())
+	{
+		return;
+	}
+	const Vector2i tile = (touch) ? map_coord(*deliveryReposAnchor) : Vector2i(mouseTileX, mouseTileY);
+	int bX = clip<int>(tile.x, 2, gameWorld.map.width - 3);
+	int bY = clip<int>(tile.y, 2, gameWorld.map.height - 3);
 
 	flagPos.coords = Vector3i(world_coord(Vector2i(bX, bY)) + Vector2i(TILE_UNITS / 2, TILE_UNITS / 2), map_TileHeight(gameWorld.map, bX, bY) + 2 * ASSEMBLY_POINT_Z_PADDING);
 }
@@ -1911,7 +2350,7 @@ static bool droidHasLeader(DROID *psDroid)
 
 
 // deal with selecting a droid
-void dealWithDroidSelect(DROID *psDroid, bool bDragBox)
+void dealWithDroidSelect(DROID *psDroid, bool bDragBox, const ClickModifiers &modifiers)
 {
 	/*	Toggle selection on and off - allows you drag around a big
 		area of droids and then exclude certain individuals */
@@ -1919,9 +2358,9 @@ void dealWithDroidSelect(DROID *psDroid, bool bDragBox)
 	{
 		DeSelectDroid(psDroid);
 	}
-	else if (ctrlShiftDown() || !droidHasLeader(psDroid))
+	else if (modifiers.add || !droidHasLeader(psDroid))
 	{
-		if (specialOrderKeyDown())
+		if (modifiers.special)
 		{
 			/* We only want to select weapon units if ALT is down on a drag */
 			if (psDroid->asWeaps[0].nStat > 0)
@@ -1933,6 +2372,47 @@ void dealWithDroidSelect(DROID *psDroid, bool bDragBox)
 		{
 			SelectDroid(psDroid);
 		}
+	}
+}
+
+/// Whether the Order Target Markers option shows the marker for the order being given
+static bool orderTargetMarkersShown()
+{
+	switch (hudSettings().orderTargetMarkers)
+	{
+	case HudOrderTargetMarkers::Auto:
+		return inputLastPointerInputWasTouch();
+	case HudOrderTargetMarkers::On:
+		return true;
+	case HudOrderTargetMarkers::Off:
+		break;
+	}
+	return false;
+}
+
+/// Orders the selection onto an object, and marks the object when a selected droid took the order
+static void orderSelectedOnto(BASE_OBJECT *psObj, const ClickModifiers &modifiers)
+{
+	const DROID_ORDER order = orderSelectedObjAdd(selectedPlayer, psObj, modifiers);
+	if (!orderTargetMarkersShown())
+	{
+		return;
+	}
+	switch (order)
+	{
+	case DORDER_NONE:
+		break;
+	case DORDER_GUARD:  // These get the sensor target's marker elsewhere
+	case DORDER_FIRESUPPORT:
+	case DORDER_COMMANDERSUPPORT:
+		break;
+	case DORDER_ATTACK:
+	case DORDER_ATTACKTARGET:
+		assignOrderTarget(psObj, OrderTargetMarker::Attack);
+		break;
+	default:
+		assignOrderTarget(psObj, OrderTargetMarker::Work);
+		break;
 	}
 }
 
@@ -1949,6 +2429,14 @@ static void FeedbackOrderGiven()
 	}
 }
 
+ClickModifiers ClickModifiers::fromKeyboard()
+{
+	ClickModifiers modifiers;
+	modifiers.add = ctrlShiftDown();
+	modifiers.special = specialOrderKeyDown();
+	return modifiers;
+}
+
 // check whether the queue order keys are pressed
 bool ctrlShiftDown()
 {
@@ -1963,7 +2451,7 @@ void AddDerrickBurningMessage()
 	}
 }
 
-static void printDroidClickInfo(DROID *psDroid)
+static void printDroidClickInfo(DROID *psDroid, const ClickModifiers &modifiers)
 {
 	const DebugInputManager& dbgInputManager = gInputManager.debugManager();
 	if (dbgInputManager.debugMappingsAllowed()) // cheating on, so output debug info
@@ -1981,10 +2469,10 @@ static void printDroidClickInfo(DROID *psDroid)
 		FeedbackOrderGiven();
 	}
 	clearSelection();
-	dealWithDroidSelect(psDroid, false);
+	dealWithDroidSelect(psDroid, false, modifiers);
 }
 
-static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection)
+static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection, Vector2i screen, const ClickModifiers &modifiers, bool rightClickOrders)
 {
 	bool ownDroid; // Not an allied droid
 	const bool isSpectator = bMultiPlayer && NetPlay.players[selectedPlayer].isSpectator;
@@ -2012,7 +2500,7 @@ static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection)
 			        getDroidActionName(psDroid->action), droidSensorRange(psDroid), objJammerPower(psDroid), UNDEG(psDroid->rot.pitch));
 			FeedbackOrderGiven();
 		}
-		orderSelectedObjAdd(selectedPlayer, (BASE_OBJECT *)psDroid, ctrlShiftDown());
+		orderSelectedOnto(psDroid, modifiers);
 
 		//lasSat structure can select a target - in multiPlayer only
 		if (bMultiPlayer && bLasSatStruct)
@@ -2027,15 +2515,15 @@ static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection)
 	ownDroid = (selectedPlayer == psDroid->player);
 	// Hack to detect if sensor was assigned
 	bSensorAssigned = true;
-	if (!bEffectiveRightClickOrders && ctrlShiftDown() && ownDroid)
+	if (!rightClickOrders && modifiers.add && ownDroid)
 	{
 		// select/deselect etc. the droid
-		dealWithDroidSelect(psDroid, false);
+		dealWithDroidSelect(psDroid, false, modifiers);
 	}
-	else if (specialOrderKeyDown() && ownDroid)
+	else if (modifiers.special && ownDroid)
 	{
 		// try to attack your own unit
-		orderSelectedObjAdd(selectedPlayer, (BASE_OBJECT *)psDroid, ctrlShiftDown());
+		orderSelectedOnto(psDroid, modifiers);
 		FeedbackOrderGiven();
 	}
 	else if (psDroid->isTransporter())
@@ -2043,7 +2531,7 @@ static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection)
 		if (selection == SC_INVALID)
 		{
 			//in multiPlayer mode we RMB to get the interface up
-			if (bMultiPlayer && !bEffectiveRightClickOrders)
+			if (bMultiPlayer && !rightClickOrders)
 			{
 				psDroid->selected = true;
 				triggerEventSelected();
@@ -2065,7 +2553,7 @@ static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection)
 			{
 				// TODO add special processing for cyborgDroids
 			}
-			orderSelectedObj(selectedPlayer, (BASE_OBJECT *)psDroid);
+			orderSelectedObj(selectedPlayer, (BASE_OBJECT *)psDroid, modifiers);
 			FeedbackOrderGiven();
 		}
 	}
@@ -2073,14 +2561,14 @@ static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection)
 	else if (psDroid->droidType == DROID_COMMAND && selection != SC_INVALID &&
 	         selection != SC_DROID_COMMAND &&
 	         selection != SC_DROID_CONSTRUCT &&
-	         !ctrlShiftDown() && ownDroid)
+	         !modifiers.add && ownDroid)
 	{
 		turnOffMultiMsg(true);
-		orderSelectedObj(selectedPlayer, (BASE_OBJECT *)psDroid);
+		orderSelectedObj(selectedPlayer, (BASE_OBJECT *)psDroid, modifiers);
 		FeedbackOrderGiven();
 		clearSelection();
 		assignSensorTarget((BASE_OBJECT *)psDroid);
-		dealWithDroidSelect(psDroid, false);
+		dealWithDroidSelect(psDroid, false, modifiers);
 		turnOffMultiMsg(false);
 	}
 	// Clicked on a sensor? Will assign to it.
@@ -2122,17 +2610,17 @@ static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection)
 	          psDroid->droidType == DROID_COMMAND)
 	         && selection == SC_DROID_DIRECT)
 	{
-		orderSelectedObj(selectedPlayer, (BASE_OBJECT *)psDroid);
+		orderSelectedObj(selectedPlayer, (BASE_OBJECT *)psDroid, modifiers);
 		FeedbackOrderGiven();
 	}
 	// Clicked on a damaged unit? Will repair it.
 	else if (psDroid->isDamaged() && repairDroidSelected(gameWorld.objects, selectedPlayer))
 	{
-		assignDestTarget();
-		orderSelectedObjAdd(selectedPlayer, (BASE_OBJECT *)psDroid, ctrlShiftDown());
+		assignDestTarget(screen);
+		orderSelectedObjAdd(selectedPlayer, (BASE_OBJECT *)psDroid, modifiers);
 		FeedbackOrderGiven();
 	}
-	else if (bEffectiveRightClickOrders && ownDroid)
+	else if (rightClickOrders && ownDroid)
 	{
 		if (!(psDroid->selected))
 		{
@@ -2144,7 +2632,7 @@ static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection)
 	// Just plain clicked on?
 	else if (ownDroid)
 	{
-		printDroidClickInfo(psDroid);
+		printDroidClickInfo(psDroid, modifiers);
 	}
 	else // Clicked on allied unit with no other possible actions
 	{
@@ -2154,7 +2642,7 @@ static void dealWithLMBDroid(DROID *psDroid, SELECTION_TYPE selection)
 	}
 }
 
-static void dealWithLMBStructure(STRUCTURE *psStructure, SELECTION_TYPE selection)
+static void dealWithLMBStructure(STRUCTURE *psStructure, SELECTION_TYPE selection, const ClickModifiers &modifiers, bool rightClickOrders)
 {
 	bool ownStruct = (psStructure->player == selectedPlayer);
 	const bool isSpectator = bMultiPlayer && NetPlay.players[selectedPlayer].isSpectator;
@@ -2175,7 +2663,7 @@ static void dealWithLMBStructure(STRUCTURE *psStructure, SELECTION_TYPE selectio
 			console(_("(Enemy!) %s, ref: %d, ID: %d Hitpoints: %d/%d"), getID(psStructure->pStructureType), psStructure->pStructureType->ref,
 			        psStructure->id, psStructure->body, psStructure->pStructureType->upgrade[psStructure->player].hitpoints);
 		}
-		orderSelectedObjAdd(selectedPlayer, (BASE_OBJECT *)psStructure, ctrlShiftDown());
+		orderSelectedOnto(psStructure, modifiers);
 		//lasSat structure can select a target - in multiPlayer only
 		if (bMultiPlayer && bLasSatStruct)
 		{
@@ -2188,7 +2676,7 @@ static void dealWithLMBStructure(STRUCTURE *psStructure, SELECTION_TYPE selectio
 	/* We've clicked on allied or own building */
 
 	//print some info at the top of the screen for the specific structure
-	if (!bEffectiveRightClickOrders)
+	if (!rightClickOrders)
 	{
 		printStructureInfo(psStructure);
 	}
@@ -2199,10 +2687,10 @@ static void dealWithLMBStructure(STRUCTURE *psStructure, SELECTION_TYPE selectio
 	}
 
 	/* Got to be built. Also, you can't 'select' derricks */
-	if (!specialOrderKeyDown() && (psStructure->status == SS_BUILT) && !psStructure->flags.test(OBJECT_FLAG_UNSELECTABLE) &&
+	if (!modifiers.special && (psStructure->status == SS_BUILT) && !psStructure->flags.test(OBJECT_FLAG_UNSELECTABLE) &&
 	    (psStructure->pStructureType->type != REF_RESOURCE_EXTRACTOR) && ownStruct)
 	{
-		if (bEffectiveRightClickOrders)
+		if (rightClickOrders)
 		{
 			if (psStructure->isFactory() && selection != SC_DROID_CONSTRUCT)
 			{
@@ -2250,7 +2738,7 @@ static void dealWithLMBStructure(STRUCTURE *psStructure, SELECTION_TYPE selectio
 		jsDebugSelected(psStructure);
 	}
 	bSensorAssigned = false;
-	orderSelectedObjAdd(selectedPlayer, (BASE_OBJECT *)psStructure, ctrlShiftDown());
+	orderSelectedOnto(psStructure, modifiers);
 	FeedbackOrderGiven();
 	if (bSensorAssigned)
 	{
@@ -2260,7 +2748,7 @@ static void dealWithLMBStructure(STRUCTURE *psStructure, SELECTION_TYPE selectio
 	if (intDemolishSelectMode())
 	{
 		// we were demolishing something - now we're done
-		if (ctrlShiftDown())
+		if (modifiers.add)
 		{
 			quickQueueMode = true;
 		}
@@ -2271,7 +2759,7 @@ static void dealWithLMBStructure(STRUCTURE *psStructure, SELECTION_TYPE selectio
 	}
 }
 
-static void dealWithLMBFeature(FEATURE *psFeature)
+static void dealWithLMBFeature(FEATURE *psFeature, const ClickModifiers &modifiers)
 {
 	if (selectedPlayer >= MAX_PLAYERS)
 	{
@@ -2281,7 +2769,7 @@ static void dealWithLMBFeature(FEATURE *psFeature)
 	//go on to check for
 	if (psFeature->psStats->damageable)
 	{
-		orderSelectedObjAdd(selectedPlayer, (BASE_OBJECT *)psFeature, ctrlShiftDown());
+		orderSelectedOnto(psFeature, modifiers);
 		//lasSat structure can select a target - in multiPlayer only
 		if (bMultiPlayer && bLasSatStruct)
 		{
@@ -2314,7 +2802,7 @@ static void dealWithLMBFeature(FEATURE *psFeature)
 						AddDerrickBurningMessage();
 					}
 
-					sendDroidInfo(psCurr, DroidOrder(DORDER_BUILD, &asStructureStats[i], psFeature->pos.xy(), playerPos.r.y), ctrlShiftDown(), currentOrderSource());
+					sendDroidInfo(psCurr, DroidOrder(DORDER_BUILD, &asStructureStats[i], psFeature->pos.xy(), playerPos.r.y), modifiers.add, currentOrderSource());
 					FeedbackOrderGiven();
 				}
 			}
@@ -2327,12 +2815,12 @@ static void dealWithLMBFeature(FEATURE *psFeature)
 		case FEAT_GEN_ARTE:
 		case FEAT_OIL_DRUM:
 			{
-				DROID *psNearestUnit = getNearestDroid(gameWorld.objects, mouseTileX * TILE_UNITS + TILE_UNITS / 2,
-				                                       mouseTileY * TILE_UNITS + TILE_UNITS / 2, true);
+				DROID *psNearestUnit = getNearestDroid(gameWorld.objects, map_coord(psFeature->pos.x) * TILE_UNITS + TILE_UNITS / 2,
+				                                       map_coord(psFeature->pos.y) * TILE_UNITS + TILE_UNITS / 2, true);
 				/* If so then find the nearest unit! */
 				if (psNearestUnit)	// bloody well should be!!!
 				{
-					sendDroidInfo(psNearestUnit, DroidOrder(DORDER_RECOVER, psFeature), ctrlShiftDown(), currentOrderSource());
+					sendDroidInfo(psNearestUnit, DroidOrder(DORDER_RECOVER, psFeature), modifiers.add, currentOrderSource());
 					FeedbackOrderGiven();
 				}
 				break;
@@ -2353,7 +2841,7 @@ debugOuput:
 	}
 }
 
-static void dealWithLMBObject(BASE_OBJECT *psClickedOn)
+static void dealWithLMBObject(BASE_OBJECT *psClickedOn, Vector2i screen, const ClickModifiers &modifiers, bool rightClickOrders)
 {
 	SELECTION_TYPE selection = establishSelection(selectedPlayer);
 	OBJECT_TYPE type = psClickedOn->type;
@@ -2361,15 +2849,15 @@ static void dealWithLMBObject(BASE_OBJECT *psClickedOn)
 	switch (type)
 	{
 	case OBJ_DROID:
-		dealWithLMBDroid((DROID *)psClickedOn, selection);
+		dealWithLMBDroid((DROID *)psClickedOn, selection, screen, modifiers, rightClickOrders);
 		break;
 
 	case OBJ_STRUCTURE:
-		dealWithLMBStructure((STRUCTURE *)psClickedOn, selection);
+		dealWithLMBStructure((STRUCTURE *)psClickedOn, selection, modifiers, rightClickOrders);
 		break;
 
 	case OBJ_FEATURE:
-		dealWithLMBFeature((FEATURE *)psClickedOn);
+		dealWithLMBFeature((FEATURE *)psClickedOn, modifiers);
 		break;
 
 	default:
@@ -2379,23 +2867,19 @@ static void dealWithLMBObject(BASE_OBJECT *psClickedOn)
 	}
 }
 
-void	dealWithLMB()
+static void dealWithLMB(const WorldPoint &at, BASE_OBJECT *psClickedOn, const ClickModifiers &modifiers, bool rightClickOrders)
 {
-	BASE_OBJECT         *psClickedOn;
 	STRUCTURE			*psStructure;
 
 	/* Don't process if in game options are on screen */
-	if (isMouseOverRadar() ||
-	    InGameOpUp == true || widgGetFromID(psWScreen, INTINGAMEOP))
+	if ((radarVisible() && CoordInRadar(at.screen().x, at.screen().y)) || InGameOpUp == true)
 	{
 		return;
 	}
 
-	/* What have we clicked on? */
-	psClickedOn = mouseTarget();
 	if (psClickedOn)
 	{
-		dealWithLMBObject(psClickedOn);
+		dealWithLMBObject(psClickedOn, at.screen(), modifiers, rightClickOrders);
 
 		return;
 	}
@@ -2405,10 +2889,10 @@ void	dealWithLMB()
 		return; // shortcut the rest (for now)
 	}
 
-	if (auto deliveryPoint = findMouseDeliveryPoint())
+	if (auto deliveryPoint = deliveryPointAt(at.screen()))
 	{
 		if (selNumSelected(gameWorld.objects, selectedPlayer) == 0) {
-			if (bEffectiveRightClickOrders)
+			if (rightClickOrders)
 			{
 				//centre the view on the owning Factory
 				psStructure = findDeliveryFactory(deliveryPoint);
@@ -2425,21 +2909,28 @@ void	dealWithLMB()
 		}
 	}
 
+	if (!at.ground().has_value())
+	{
+		return;
+	}
+	const Vector2i ground = at.ground().value();
+	const Vector2i tile = at.tile().value();
+
 	// now changed to use the multiple order stuff
 	// clicked on a destination.
-	orderSelectedLoc(selectedPlayer, mousePos.x, mousePos.y, ctrlShiftDown());  // ctrlShiftDown() = ctrl clicked a destination, add an order
+	orderSelectedLoc(selectedPlayer, ground.x, ground.y, modifiers);  // modifiers.add = ctrl clicked a destination, add an order
 	/* Otherwise send them all */
 	if (getNumDroidsSelected())
 	{
-		assignDestTarget();
+		assignDestTarget(at.screen());
 		audio_PlayTrack(ID_SOUND_SELECT);
 	}
 
 	const DebugInputManager& dbgInputManager = gInputManager.debugManager();
-	if (dbgInputManager.debugMappingsAllowed() && tileOnMap(gameWorld.map, mouseTileX, mouseTileY))
+	if (dbgInputManager.debugMappingsAllowed() && tileOnMap(gameWorld.map, tile.x, tile.y))
 	{
-		MAPTILE *psTile = mapTile(gameWorld.map, mouseTileX, mouseTileY);
-		uint8_t aux = auxTile(gameWorld.map, mouseTileX, mouseTileY, selectedPlayer);
+		MAPTILE *psTile = mapTile(gameWorld.map, tile.x, tile.y);
+		uint8_t aux = auxTile(gameWorld.map, tile.x, tile.y, selectedPlayer);
 
 		int flipVal = 0;
 		if (TileNumber_texture(psTile->texture) & TILE_XFLIP)
@@ -2453,9 +2944,9 @@ void	dealWithLMB()
 
 		console("%s tile %d, %d [%d, %d] continent(l%d, h%d) level %g illum %d ao %d col %x %s %s w=%d s=%d j=%d tile#%d (decal=%s, ground [#%d, size=%.3f], f%d r%d)",
 		        tileIsExplored(psTile) ? "Explored" : "Unexplored",
-		        mouseTileX, mouseTileY, world_coord(mouseTileX), world_coord(mouseTileY),
+		        tile.x, tile.y, world_coord(tile.x), world_coord(tile.y),
 		        (int)psTile->limitedContinent, (int)psTile->hoverContinent, psTile->level, (int)psTile->illumination,
-				(int)psTile->ambientOcclusion, getCurrentLightmapData()(mouseTileX, mouseTileY).rgba(),
+				(int)psTile->ambientOcclusion, getCurrentLightmapData()(tile.x, tile.y).rgba(),
 		        aux & AUXBITS_DANGER ? "danger" : "", aux & AUXBITS_THREAT ? "threat" : "",
 		        (int)psTile->watchers[selectedPlayer], (int)psTile->sensors[selectedPlayer], (int)psTile->jammers[selectedPlayer],
 				TileNumber_tile(psTile->texture), (TILE_HAS_DECAL(psTile)) ? "y" : "n",
@@ -2470,14 +2961,12 @@ bool	getRotActive()
 }
 
 // process LMB double clicks
-static void dealWithLMBDClick()
+static void dealWithLMBDClick(BASE_OBJECT *psClickedOn)
 {
-	BASE_OBJECT		*psClickedOn;
 	DROID			*psDroid;
 	STRUCTURE		*psStructure;
 
 	/* What have we clicked on? */
-	psClickedOn = mouseTarget();
 	/* If not NULL, then it's a droid or a structure */
 	if (psClickedOn != nullptr)
 	{
@@ -2516,9 +3005,9 @@ static void dealWithLMBDClick()
 }
 
 /**
- * Find a delivery point, owned by `selectedPlayer`, pointed by the mouse.
+ * Find a delivery point, owned by `selectedPlayer`, at a screen point.
  */
-static FLAG_POSITION *findMouseDeliveryPoint()
+FLAG_POSITION *deliveryPointAt(Vector2i screen)
 {
 	if (selectedPlayer >= MAX_PLAYERS)
 	{
@@ -2536,7 +3025,7 @@ static FLAG_POSITION *findMouseDeliveryPoint()
 		auto dispR = psPoint->screenR;
 		if (DrawnInLastFrame(psPoint->frameNumber) == true)	// Only check DP's that are on screen
 		{
-			if (mouseInBox(dispX - dispR, dispY - dispR, dispX + dispR, dispY + dispR))
+			if (pointInBox(screen, dispX - dispR, dispY - dispR, dispX + dispR, dispY + dispR))
 			{
 				// We HAVE clicked on DP!
 				return psPoint;
@@ -2547,19 +3036,17 @@ static FLAG_POSITION *findMouseDeliveryPoint()
 	return nullptr;
 }
 
-static void dealWithRMB()
+static void dealWithRMB(const WorldPoint &at, BASE_OBJECT *psClickedOn, const ClickModifiers &modifiers, bool rightClickOrders)
 {
-	BASE_OBJECT			*psClickedOn;
 	DROID				*psDroid;
 	STRUCTURE			*psStructure;
 
-	if (isMouseOverRadar() || InGameOpUp == true || widgGetFromID(psWScreen, INTINGAMEOP))
+	if ((radarVisible() && CoordInRadar(at.screen().x, at.screen().y)) || InGameOpUp == true)
 	{
 		return;
 	}
 
 	/* What have we clicked on? */
-	psClickedOn = mouseTarget();
 	/* If not NULL, then it's a droid or a structure */
 	if (psClickedOn != nullptr)
 	{
@@ -2570,17 +3057,17 @@ static void dealWithRMB()
 			psDroid = (DROID *) psClickedOn;
 			if (psDroid->player == selectedPlayer)
 			{
-				if (bEffectiveRightClickOrders && ctrlShiftDown())
+				if (rightClickOrders && modifiers.add)
 				{
-					dealWithDroidSelect(psDroid, false);
+					dealWithDroidSelect(psDroid, false, modifiers);
 				}
 				// Not a transporter
 				else if (!psDroid->isTransporter())
 				{
-					if (bEffectiveRightClickOrders)
+					if (rightClickOrders)
 					{
 						/* We've clicked on one of our own droids */
-						printDroidClickInfo(psDroid);
+						printDroidClickInfo(psDroid, modifiers);
 					}
 					else
 					{
@@ -2597,7 +3084,7 @@ static void dealWithRMB()
 				{
 					if (bMultiPlayer)
 					{
-						if (bEffectiveRightClickOrders && !(psDroid->selected))
+						if (rightClickOrders && !(psDroid->selected))
 						{
 							clearSelection();
 							SelectDroid(psDroid);
@@ -2627,12 +3114,12 @@ static void dealWithRMB()
 			if (psStructure->player == selectedPlayer)
 			{
 				/* We've clicked on our own building */
-				if (bEffectiveRightClickOrders && intDemolishSelectMode())
+				if (rightClickOrders && intDemolishSelectMode())
 				{
-					orderSelectedObjAdd(selectedPlayer, psClickedOn, ctrlShiftDown());
+					orderSelectedObjAdd(selectedPlayer, psClickedOn, modifiers);
 					FeedbackOrderGiven();
 					// we were demolishing something - now we're done
-					if (ctrlShiftDown())
+					if (modifiers.add)
 					{
 						quickQueueMode = true;
 					}
@@ -2652,7 +3139,7 @@ static void dealWithRMB()
 				{
 					clearSelection();
 
-					if (bEffectiveRightClickOrders)
+					if (rightClickOrders)
 					{
 						if ((psStructure->status == SS_BUILT) &&
 						    (psStructure->pStructureType->type != REF_RESOURCE_EXTRACTOR))
@@ -2690,9 +3177,9 @@ static void dealWithRMB()
 	}
 	else
 	{
-		if (auto deliveryPoint = findMouseDeliveryPoint())
+		if (auto deliveryPoint = deliveryPointAt(at.screen()))
 		{
-			if (bEffectiveRightClickOrders)
+			if (rightClickOrders)
 			{
 				startDeliveryPosition(deliveryPoint);
 			}
@@ -2727,7 +3214,7 @@ static MOUSE_TARGET	itemUnderMouse(BASE_OBJECT **ppObjectUnderMouse)
 
 	*ppObjectUnderMouse = nullptr;
 
-	if (mouseTileX < 0 || mouseTileY < 0 || mouseTileX > (int)(gameWorld.map.width - 1) || mouseTileY > (int)(gameWorld.map.height - 1))
+	if (!mouseOverTerrain || mouseTileX < 0 || mouseTileY < 0 || mouseTileX > (int)(gameWorld.map.width - 1) || mouseTileY > (int)(gameWorld.map.height - 1))
 	{
 		retVal = MT_BLOCKING;
 		return retVal;
@@ -3036,7 +3523,7 @@ static SELECTION_TYPE	establishSelection(UDWORD _selectedPlayer)
 }
 
 /* Just returns true if the building's present body points aren't 100 percent */
-static bool	buildingDamaged(STRUCTURE *psStructure)
+static bool	buildingDamaged(const STRUCTURE *psStructure)
 {
 	return psStructure->body < psStructure->structureBody();
 }
@@ -3149,16 +3636,40 @@ static void handleDeselectionClick()
 	intObjectSelected(nullptr);
 }
 
+void worldDeselect()
+{
+	handleDeselectionClick();
+}
+
 //access function for bSensorAssigned variable
 void setSensorAssigned()
 {
 	bSensorAssigned = true;
 }
 
+// A finger goes to the world side only on the 3D view of a game in progress, off the HUD (the radar included), and
+// while nothing modal has taken input away from the game. As with mouse clicks, edit mode and the mission results
+// keep it on the UI.
+static TouchRoute touchRouteAt(int x, int y)
+{
+	if (GetGameMode() != GS_NORMAL || loop_GetVideoStatus() || !inputCanDriveGame() || InGameOpUp || bDisplayMultiJoiningStatus
+		|| intMode == INT_EDIT || intMode == INT_MISSIONRES)
+	{
+		return TouchRoute::Ui;
+	}
+	if (widgPointerHitTest(psWScreen, x, y))
+	{
+		return TouchRoute::Ui;
+	}
+	return TouchRoute::World;
+}
+
 /* Initialise the display system */
 bool dispInitialise()
 {
 	flagReposVarsValid = false;
+	touchBindingsGameStarted();
 	gInputManager.contexts().resetStates();
+	inputSetTouchRouteQuery(touchRouteAt);
 	return true;
 }

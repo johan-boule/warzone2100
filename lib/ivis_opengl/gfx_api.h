@@ -39,6 +39,7 @@
 #include "lib/framework/loading_task_fwd.h"
 #include "screen.h"
 #include "pietypes.h"
+#include "shader_catalog.h"
 #include "gfx_api_formats_def.h"
 #include "render_graph/pipeline_surfaces.h"
 #include "render_graph/render_pass.h"
@@ -101,6 +102,7 @@ namespace gfx_api
 	{
 		virtual void bind() = 0;
 		virtual bool isArray() const = 0;
+		virtual bool isDepthFormat() const { return false; }
 		virtual void flush() {};
 		virtual size_t backend_internal_value() const = 0; // used for backend-specific internal purposes
 		virtual ~abstract_texture() {};
@@ -143,8 +145,9 @@ namespace gfx_api
 		{
 			 vertex_buffer,
 			 index_buffer,
+			 storage_buffer,
 		};
-		static const size_t USAGE_COUNT = 2;
+		static const size_t USAGE_COUNT = 3;
 
 		// Create a new data store for the buffer. Any existing data store will be deleted.
 		// The new data store is created with the specified `size` in bytes.
@@ -290,6 +293,8 @@ namespace gfx_api
 		nearest_clamped,
 		nearest_border,
 		anisotropic_repeat,
+		nearest_depth, // nearest_clamped, for a slot that may receive a depth-format texture read as a float
+		bilinear_mip_clamped, // Bilinear within an explicitly chosen mip, clamped to edge (`textureLod` with integer levels).
 	};
 
 	enum class border_color
@@ -305,6 +310,27 @@ namespace gfx_api
 	{
 		fragment,
 		tessellation_evaluation,
+		compute,
+	};
+
+	// Vulkan descriptor bindings for compute resources, in the same set as the sampled textures
+	// (bindings 0 to kMaxComputeSlotsPerKind - 1). OpenGL assigns its own (see glComputeStorageBufferBinding).
+	constexpr uint32_t kStorageImageBindingBase = 16;
+	constexpr uint32_t kStorageBufferBindingBase = 32;
+	constexpr uint32_t kMaxComputeSlotsPerKind = 14;
+
+	struct storage_image_input
+	{
+		const std::size_t slot;
+		const std::size_t binding;
+		const char* glsl_name;
+	};
+
+	struct storage_buffer_input
+	{
+		const std::size_t slot;
+		const std::size_t binding;
+		const char* glsl_name;
 	};
 
 	struct texture_input
@@ -332,12 +358,14 @@ namespace gfx_api
 		gfx_api::state_description state_desc;
 		SHADER_MODE shader_mode;
 		gfx_api::primitive_type primitive;
+		gfx_api::index_type index;
 		std::vector<std::type_index> uniform_blocks;
 		std::vector<gfx_api::texture_input> texture_desc;
 		std::vector<gfx_api::vertex_buffer> attribute_descriptions;
 		std::vector<const char*> uniform_block_names;
 
 		pipeline_create_info(const gfx_api::state_description &state_desc, const SHADER_MODE& shader_mode, const gfx_api::primitive_type& primitive,
+								  const gfx_api::index_type& index,
 								  const std::vector<std::type_index>& uniform_blocks,
 								  const std::vector<gfx_api::texture_input>& texture_desc,
 								  const std::vector<gfx_api::vertex_buffer>& attribute_descriptions,
@@ -345,6 +373,7 @@ namespace gfx_api
 		: state_desc(state_desc)
 		, shader_mode(shader_mode)
 		, primitive(primitive)
+		, index(index)
 		, uniform_blocks(uniform_blocks)
 		, texture_desc(texture_desc)
 		, attribute_descriptions(attribute_descriptions)
@@ -364,13 +393,15 @@ namespace gfx_api
 		uint32_t shadowFilterSize = 5;
 		uint32_t shadowCascadesCount = WZ_MAX_SHADOW_CASCADES;
 		bool isPointLightPerPixelEnabled = false;
+		bool contactShadowsEnabled = false;
 
 		bool operator==(const lighting_constants& rhs) const
 		{
 			return shadowMode == rhs.shadowMode
 			&& shadowFilterSize == rhs.shadowFilterSize
 			&& shadowCascadesCount == rhs.shadowCascadesCount
-			&& isPointLightPerPixelEnabled == rhs.isPointLightPerPixelEnabled;
+			&& isPointLightPerPixelEnabled == rhs.isPointLightPerPixelEnabled
+			&& contactShadowsEnabled == rhs.contactShadowsEnabled;
 		}
 	};
 
@@ -409,7 +440,47 @@ namespace gfx_api
 
 	const char* to_string(data_buffer_transport transport);
 
-	struct context
+	struct compute_pipeline_create_info
+	{
+		SHADER_MODE shader_mode = SHADER_NONE;
+		std::vector<std::type_index> uniform_blocks;
+		std::vector<const char*> uniform_block_names;
+		std::vector<texture_input> sampled;
+		std::vector<storage_image_input> storage_images;
+		std::vector<storage_buffer_input> storage_buffers;
+	};
+
+	// Backend compute pipelines inherit this so the helper can bind resources without a draw path.
+	struct compute_pipeline_state_object : pipeline_state_object
+	{
+		virtual void bind_sampled_textures(const std::vector<texture_input>&, const std::vector<abstract_texture*>&)
+		{
+			ASSERT(false, "compute sampled bind is not implemented");
+		}
+		virtual void bind_storage_images(const std::vector<storage_image_input>&, const std::vector<abstract_texture*>&)
+		{
+			ASSERT(false, "compute storage-image bind is not implemented");
+		}
+		virtual void bind_storage_buffers(const std::vector<storage_buffer_input>&, const std::vector<buffer*>&)
+		{
+			ASSERT(false, "compute storage-buffer bind is not implemented");
+		}
+	};
+
+	// Clean, display-friendly pieces of the active backend's identity (for
+	// UI display - see gfx_api::getBackendInfoForDisplay())
+	struct BackendInfoForDisplay
+	{
+		std::string backend;			// "OpenGL", "Vulkan", "Null"
+		std::string version;			// ex. "4.2" / "ES 3.0" (OpenGL), "1.3" (Vulkan), "" (Null)
+		std::string renderer;			// cleaned-up renderer / device name
+		uint64_t estimatedVRAMinMiB = 0;	// the result of get_estimated_vram_mb()
+	};
+
+	/// gfx_api::context implements SurfaceGenerationSource through its existing
+	/// pipelineSurfaceGeneration() virtual, so the history registry can read slot
+	/// generations without a concrete backend.
+	struct context : public SurfaceGenerationSource
 	{
 		enum class buffer_storage_hint
 		{
@@ -443,6 +514,14 @@ namespace gfx_api
 		virtual buffer* create_buffer_object(const buffer::usage&, const buffer_storage_hint& = buffer_storage_hint::static_draw, const std::string& debugName = "") = 0;
 		virtual pipeline_state_object* build_pipeline(pipeline_state_object* existing_pso,
 													  const pipeline_create_info& createInfo) = 0;
+		virtual bool supportsComputeShaders() const { return false; }
+		virtual pipeline_state_object* build_compute_pipeline(
+			pipeline_state_object* existing,
+			const compute_pipeline_create_info& info) = 0;
+		virtual void bind_compute_pipeline(pipeline_state_object* pso) = 0;
+		virtual void dispatch_compute(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ) = 0;
+		virtual texture* create_storage_texture(size_t width, size_t height,
+			pixel_format format, const std::string& debugName) = 0;
 		virtual void bind_pipeline(pipeline_state_object*, bool notextures) = 0;
 		virtual void bind_index_buffer(buffer&, const index_type&) = 0;
 		virtual void unbind_index_buffer(buffer&) = 0;
@@ -482,6 +561,10 @@ namespace gfx_api
 		// resolvable depth difference. (Vulkan: slopeFactor / constantFactor.)
 		virtual void set_polygon_offset(const float& factor, const float& units) = 0;
 		virtual void set_depth_range(const float& min, const float& max) = 0;
+		/// Cuts what the active pass draws next to a rectangle, given as fractions of its viewport (x0, y0, x1, y1, from
+		/// the top left), until called again (nullopt: no cut). The UI clip's safety net (pie_PushUIClip): it lasts until
+		/// the pass ends
+		virtual void set_ui_scissor(const optional<glm::vec4>& normalizedRect) { (void)normalizedRect; }
 		virtual int32_t get_context_value(const context_value property) = 0;
 		virtual uint64_t get_estimated_vram_mb(bool dedicatedOnly) = 0;
 		static context& get();
@@ -505,7 +588,7 @@ namespace gfx_api
 		///   pie_ScreenFrameRenderEnd()
 		///     ... when !headlessOrSkipDrawing() ...
 		///     -> acquireSwapchainForFrameDraw()   // Vulkan: acquire only; never recreate
-		///     -> CachedRenderGraph::ensureBuilt(snapshot) + execute() when canRecordSwapchainDraws()
+		///     -> CachedRenderGraph::ensureBuilt(snapshot, historyPhase) + execute() when canRecordSwapchainDraws()
 		///     -> finishScreenFrame()              // ALWAYS when gfx initialized: seal/submit/present,
 		///                                         // ring advance; WSI recovery deferred to next Begin
 		///
@@ -535,6 +618,10 @@ namespace gfx_api
 
 		virtual size_t getDepthPassDimensions(size_t idx) { return 0; }
 		virtual gfx_api::abstract_texture* getPipelineSurface(PipelineSurfaceId id) { return nullptr; }
+		/// Generation of the live GPU object for `id`. Changes on create and destroy. 0 when the backend has no store.
+		virtual uint64_t pipelineSurfaceGeneration(PipelineSurfaceId) const { return 0; }
+		HistoryRegistry& historyRegistry() { return _historyRegistry; }
+		const HistoryRegistry& historyRegistry() const { return _historyRegistry; }
 		virtual PipelineSurfaceUsage pipelineSurfaceUsage(PipelineSurfaceId id) const;
 		virtual const ResolvedSurfaceSpec& resolvedPipelineSurface(PipelineSurfaceId id) const;
 		bool isPipelineSurfaceDepthRole(PipelineSurfaceId id) const
@@ -643,6 +730,26 @@ namespace gfx_api
 		/// The most recently completed measurement (compare frameNum to detect new samples)
 		optional<GpuFrameTiming> getLastGpuFrameTiming() const { return _lastGpuFrameTiming; }
 
+		/// GPU time per render pass: each execution batch of the render graph, from its start to its end
+		struct GpuPassTimings
+		{
+			/// The frame the measurement belongs to (current_FrameNum numbering)
+			size_t frameNum = 0;
+			/// The batches in execution order (the passes sharing one render pass, joined by " + ")
+			std::vector<std::string> names;
+			std::vector<uint64_t> durationsNs;
+			/// When each batch started, from when the first one did
+			std::vector<uint64_t> startsNs;
+		};
+		static constexpr size_t GPU_PASS_TIMING_MAX_PASSES = 64;
+		/// Enable or disable timing every render pass, every frame (debug: a timing overlay).
+		/// As with the frame timing, results are read without stalling, a few frames after the frame
+		/// they measure. At most GPU_PASS_TIMING_MAX_PASSES passes per frame are timed.
+		virtual bool setGpuPassTimingEnabled(bool enabled) { return !enabled; }
+		bool gpuPassTimingEnabled() const { return _gpuPassTimingEnabled; }
+		/// The most recently completed measurement (compare frameNum to detect new samples)
+		optional<GpuPassTimings> getLastGpuPassTimings() const { return _lastGpuPassTimings; }
+
 		/// When a presented frame actually reached the display, as reported by the presentation engine
 		struct PresentationTiming
 		{
@@ -731,6 +838,17 @@ namespace gfx_api
 		/// Pre-warm backend pass resources after compile (e.g. Vulkan render-pass layout ids).
 		virtual void warmCompiledRenderGraph(std::vector<RenderPassDesc>& passes,
 			PassGraphCompileResult& compileResult);
+		/// Pipeline prewarm (`PipelinePrewarmJob`): build pipelines ahead of their first use, for the render pass a
+		/// compiled graph pass will run in. Between frames' recording only (not while a graph executes). Between
+		/// begin and end, `pipeline_state_helper<...>::prewarm()` builds a pipeline for that pass
+		/// (Vulkan: a pipeline belongs to its render pass's layout, so one bound in several passes is built for each)
+		virtual bool beginPipelinePrewarm(const RenderPassDesc& pass, const CompiledPass& compiledPass) { return true; }
+		virtual void prewarmPipeline(pipeline_state_object* pso) { }
+		virtual void endPipelinePrewarm() { }
+		/// When enabled, logs each pipeline built as it is first bound
+		/// (one missing from its pass's declarations in `PassPipelineTable`)
+		void setPipelineMissReporting(bool enabled) { _pipelineMissReporting = enabled; }
+		bool pipelineMissReporting() const { return _pipelineMissReporting; }
 		// Emit any out-of-graph pre-pass layout/sync barriers for a batch of passes (the passes
 		// sharing one render pass). Called once before beginPass, outside any active render pass.
 		virtual void emitPrePassBarriers(const ExecutionBatch& batch,
@@ -746,6 +864,7 @@ namespace gfx_api
 		virtual uint64_t debugGetPerfValue(PERF_POINT pp) = 0;
 		virtual std::map<std::string, std::string> getBackendGameInfo() = 0;
 		virtual const std::string& getFormattedRendererInfoString() const = 0;
+		virtual BackendInfoForDisplay getBackendInfoForDisplay() = 0;
 		virtual bool getScreenshot(std::function<void (std::unique_ptr<iV_Image>)> callback) = 0;
 		virtual void handleWindowSizeChange(unsigned int oldWidth, unsigned int oldHeight, unsigned int newWidth, unsigned int newHeight) = 0;
 		virtual std::pair<uint32_t, uint32_t> getDrawableDimensions() = 0;
@@ -757,6 +876,8 @@ namespace gfx_api
 		virtual bool setSwapInterval(swap_interval_mode mode, const SetSwapIntervalCompletionHandler& completionHandler) = 0;
 		virtual swap_interval_mode getSwapInterval() const = 0;
 		virtual bool textureFormatIsSupported(pixel_format_target target, pixel_format format, pixel_format_usage::flags usage) = 0;
+		// True if the backend never samples or reads back textures (the null backend)
+		virtual bool discardsTextureData() const { return false; }
 		virtual bool supportsMipLodBias() const = 0;
 		virtual bool supports2DTextureArrays() const = 0;
 		virtual bool supportsIntVertexAttributes() const = 0;
@@ -768,6 +889,9 @@ namespace gfx_api
 		uint64_t getRenderGraphEpoch() const { return _renderGraphEpoch; }
 		// tessellation shader support (primitive_type::patch_list_4 + TCS/TES pipeline stages)
 		virtual bool supportsTessellationShaders() const { return false; }
+		bool isComputePassActive() const { return _computePassActive; }
+		/// Pass desc live for the current begin/record/end. Null when no pass is active.
+		virtual const RenderPassDesc* activePassDesc() const { return nullptr; }
 		// instanced rendering APIs
 		virtual bool supportsInstancedRendering() = 0;
 		virtual void draw_instanced(const std::size_t& offset, const std::size_t &count, const primitive_type &primitive, std::size_t instance_count) = 0;
@@ -793,6 +917,7 @@ namespace gfx_api
 		// True while executeCompiledRenderGraph() is running. Draw/bind APIs must only be called from record callbacks.
 		bool renderGraphExecuting() const { return _renderGraphExecuting; }
 		void setRenderGraphExecuting(bool executing) { _renderGraphExecuting = executing; }
+		void setComputePassActive(bool active) { _computePassActive = active; }
 		void bumpRenderGraphEpoch() { ++_renderGraphEpoch; }
 
 		static SceneEffectSurfaces normalizeSceneEffectSurfaces(SceneEffectSurfaces cfg)
@@ -803,6 +928,7 @@ namespace gfx_api
 			};
 			normalizeBlurResolution(cfg.ssaoResolution);
 			normalizeBlurResolution(cfg.ssrResolution);
+			normalizeBlurResolution(cfg.contactShadowsResolution);
 			return cfg;
 		}
 		void storeSceneEffectSurfaces(SceneEffectSurfaces cfg)
@@ -813,8 +939,15 @@ namespace gfx_api
 		// GPU frame timing state maintained by the backends
 		bool _gpuFrameTimingEnabled = false;
 		optional<GpuFrameTiming> _lastGpuFrameTiming;
+		bool _gpuPassTimingEnabled = false;
+		optional<GpuPassTimings> _lastGpuPassTimings;
+		/// The execution batch beginPass starts (set by executeCompiledRenderGraph, for the pass timing's names)
+		std::string _gpuPassTimingBatchName;
 
 	protected:
+		/// Called by backends to report pipeline builds when first bound (logs when miss reporting is on)
+		void reportPipelineBuiltOnFirstUse(const pipeline_create_info& createInfo, optional<size_t> renderPass) const;
+
 		/// Called by backends where the per-frame uniform storage rotates
 		/// (This is what makes every reference from the previous frame stale)
 		void advanceFrameUniformGeneration()
@@ -823,8 +956,11 @@ namespace gfx_api
 		}
 
 	private:
+		bool _pipelineMissReporting = false;
+		HistoryRegistry _historyRegistry;
 		uint32_t _frameUniformGeneration = 0;
 		bool _renderGraphExecuting = false;
+		bool _computePassActive = false;
 		uint64_t _renderGraphEpoch = 1;
 		bool _screenGeometryDirty = true;
 		optional<float> _mipLodBias;
@@ -867,6 +1003,10 @@ namespace gfx_api
 	/// Log the first color texture that loads without an sRGB format while linear lighting is on
 	void noteColorTextureFormat(pixel_format format, const std::string& filename);
 
+	// Clean, display-friendly identity of the active backend (see
+	// BackendInfoForDisplay). Requires an initialized gfx context.
+	BackendInfoForDisplay getBackendInfoForDisplay();
+
 	// High-level API for getting an uncompressed image (iV_Image) from a file
 	std::unique_ptr<iV_Image> loadUncompressedImageFromFile(const char *filename, gfx_api::pixel_format_target target, gfx_api::texture_type textureType, int maxWidth = -1, int maxHeight = -1, bool forceRGBA8 = false);
 
@@ -905,6 +1045,7 @@ namespace gfx_api
 	inline constexpr char kSampler_TextureNormal[] = "TextureNormal";
 	inline constexpr char kSampler_TextureSpecular[] = "TextureSpecular";
 	inline constexpr char kSampler_shadowMap[] = "shadowMap";
+	inline constexpr char kSampler_contactShadowTex[] = "contactShadowTex";
 	inline constexpr char kSampler_lightmap_tex[] = "lightmap_tex";
 	inline constexpr char kSampler_groundTex[] = "groundTex";
 	inline constexpr char kSampler_groundNormal[] = "groundNormal";
@@ -949,6 +1090,8 @@ namespace gfx_api
 		shader_stage stage = shader_stage::fragment>
 	struct texture_description
 	{
+		static constexpr shader_stage sampled_stage = stage;
+
 		static texture_input get_desc()
 		{
 			return texture_input{ texture_unit, sampler, target, border, stage, glsl_name };
@@ -979,6 +1122,28 @@ namespace gfx_api
 		static constexpr const char* value = "cbuffer";
 	};
 
+	// Debug builds check that depth-format textures are only bound to depth_map or nearest_depth slots
+#if !defined(WZ_GFX_API_DEPTH_SLOT_CHECKS)
+#  if !defined(NDEBUG)
+#    define WZ_GFX_API_DEPTH_SLOT_CHECKS 1
+#  else
+#    define WZ_GFX_API_DEPTH_SLOT_CHECKS 0
+#  endif
+#endif
+
+	inline void check_depth_texture_slots(const std::vector<texture_input>& texture_descs, const std::vector<abstract_texture*>& textures)
+	{
+		for (size_t i = 0; i < textures.size() && i < texture_descs.size(); ++i)
+		{
+			if (textures[i] == nullptr || !textures[i]->isDepthFormat())
+			{
+				continue;
+			}
+			ASSERT(texture_descs[i].target == pixel_format_target::depth_map || texture_descs[i].sampler == sampler_type::nearest_depth,
+				   "Depth-format texture bound to texture slot %zu, which is declared neither pixel_format_target::depth_map nor sampler_type::nearest_depth", texture_descs[i].id);
+		}
+	}
+
 	template<typename rasterizer, primitive_type primitive, index_type index, typename uniform_inputs, typename vertex_buffer_inputs, typename texture_inputs, SHADER_MODE shader>
 	struct pipeline_state_helper
 	{
@@ -992,6 +1157,7 @@ namespace gfx_api
 
 		void bind()
 		{
+			ASSERT(!gfx_api::context::get().isComputePassActive(), "graphics bind during a compute pass");
 			if (this->nextpso != nullptr && !this->nextpso->broken)
 			{
 				if (this->pso != nullptr) delete this->pso;
@@ -1019,6 +1185,9 @@ namespace gfx_api
 		void bind_textures(Args&&... args)
 		{
 			static_assert(sizeof...(args) == std::tuple_size<texture_inputs>::value, "Wrong number of textures");
+#if WZ_GFX_API_DEPTH_SLOT_CHECKS
+			check_depth_texture_slots(texture_descriptions(), { args... });
+#endif
 			gfx_api::context::get().bind_textures(texture_descriptions(), { args... });
 		}
 
@@ -1094,13 +1263,25 @@ namespace gfx_api
 
 		bool recompile()
 		{
-			nextpso = gfx_api::context::get().build_pipeline(pso, pipeline_create_info(rasterizer::get(), shader, primitive, untuple_typeinfo(uniform_inputs{}), texture_descriptions(), untuple<vertex_buffer>(vertex_buffer_inputs{}), untuple_block_names(uniform_inputs{})));
+			ASSERT(!shader_is_compute(shader_catalog(shader)), "graphics pipeline cannot use a compute shader");
+			nextpso = gfx_api::context::get().build_pipeline(pso, pipeline_create_info(rasterizer::get(), shader, primitive, index, untuple_typeinfo(uniform_inputs{}), texture_descriptions(), untuple<vertex_buffer>(vertex_buffer_inputs{}), untuple_block_names(uniform_inputs{})));
 			return nextpso != nullptr && !nextpso->broken;
 		}
 
 		bool isBroken()
 		{
 			return nextpso ? nextpso->broken : pso->broken;
+		}
+
+		/// Build this pipeline ahead of its first use: for the pass being prewarmed (`context::beginPipelinePrewarm`)
+		static void prewarm()
+		{
+			auto& helper = get();
+			pipeline_state_object* built = helper.nextpso ? helper.nextpso : helper.pso;
+			if (built != nullptr && !built->broken)
+			{
+				gfx_api::context::get().prewarmPipeline(built);
+			}
 		}
 
 	private:
@@ -1150,6 +1331,321 @@ namespace gfx_api
 		}
 
 		template<typename...Args>
+		static std::vector<const char*> untuple_block_names(const std::tuple<Args...>&)
+		{
+			return std::vector<const char*>({ uniform_block_name<Args>::value... });
+		}
+	};
+
+	template<std::size_t slot, const char* glsl_name>
+	struct storage_image_description
+	{
+		static constexpr std::size_t binding = kStorageImageBindingBase + slot;
+		static storage_image_input get_desc()
+		{
+			static_assert(slot < kMaxComputeSlotsPerKind, "storage image slot would overlap the storage buffer bindings");
+			return storage_image_input{ slot, binding, glsl_name };
+		}
+	};
+
+	template<std::size_t slot, const char* glsl_name>
+	struct storage_buffer_description
+	{
+		static constexpr std::size_t binding = kStorageBufferBindingBase + slot;
+		static storage_buffer_input get_desc()
+		{
+			static_assert(slot < kMaxComputeSlotsPerKind, "storage buffer slot is out of range");
+			return storage_buffer_input{ slot, binding, glsl_name };
+		}
+	};
+
+	template<typename... Ts>
+	struct sampled_inputs_are_compute : std::integral_constant<bool,
+		(... && (Ts::sampled_stage == shader_stage::compute))> {};
+
+	template<>
+	struct sampled_inputs_are_compute<> : std::true_type {};
+
+	template<typename Tuple>
+	struct tuple_sampled_are_compute;
+
+	template<typename... Ts>
+	struct tuple_sampled_are_compute<std::tuple<Ts...>> : sampled_inputs_are_compute<Ts...> {};
+
+	template<typename UniformInputs, typename SampledInputs, typename StorageImageInputs, typename StorageBufferInputs, SHADER_MODE Shader>
+	struct compute_pipeline_helper
+	{
+		static compute_pipeline_helper& get()
+		{
+			static compute_pipeline_helper object;
+			return object;
+		}
+
+		void bind()
+		{
+			ASSERT(gfx_api::context::get().isComputePassActive(), "compute bind outside a compute pass");
+			if (this->nextpso != nullptr && !this->nextpso->broken)
+			{
+				if (this->pso != nullptr)
+				{
+					delete this->pso;
+				}
+				this->pso = this->nextpso;
+				this->nextpso = nullptr;
+			}
+			ASSERT_OR_RETURN(, pso != nullptr && !pso->broken, "compute pipeline failed to build");
+			gfx_api::context::get().bind_compute_pipeline(pso);
+		}
+
+		template<typename... Args>
+		void bind_textures(Args&&... args)
+		{
+			static_assert(sizeof...(args) == std::tuple_size<SampledInputs>::value, "Wrong number of textures");
+			ASSERT(gfx_api::context::get().isComputePassActive(), "bind_textures outside a compute pass");
+			if constexpr (sizeof...(args) > 0)
+			{
+				const abstract_texture* bound[] = { args... };
+				if (!computePassDeclares(bound, sizeof...(args), true))
+				{
+					return;
+				}
+			}
+			auto* compute = dynamic_cast<compute_pipeline_state_object*>(pso);
+			ASSERT_OR_RETURN(, compute != nullptr && !compute->broken, "compute pipeline is not bound");
+			compute->bind_sampled_textures(sampled_descriptions(), { args... });
+		}
+
+		template<typename... Args>
+		void bind_storage_images(Args&&... args)
+		{
+			static_assert(sizeof...(args) == std::tuple_size<StorageImageInputs>::value, "Wrong number of storage images");
+			ASSERT(gfx_api::context::get().isComputePassActive(), "bind_storage_images outside a compute pass");
+			if constexpr (sizeof...(args) > 0)
+			{
+				const abstract_texture* bound[] = { args... };
+				if (!computePassDeclares(bound, sizeof...(args), false))
+				{
+					return;
+				}
+			}
+			auto* compute = dynamic_cast<compute_pipeline_state_object*>(pso);
+			ASSERT_OR_RETURN(, compute != nullptr && !compute->broken, "compute pipeline is not bound");
+			compute->bind_storage_images(storage_image_descriptions(), { args... });
+		}
+
+		template<typename... Args>
+		void bind_storage_buffers(Args&&... args)
+		{
+			static_assert(sizeof...(args) == std::tuple_size<StorageBufferInputs>::value, "Wrong number of storage buffers");
+			ASSERT(gfx_api::context::get().isComputePassActive(), "bind_storage_buffers outside a compute pass");
+			if constexpr (sizeof...(args) > 0)
+			{
+				const buffer* bound[] = { args... };
+				const RenderPassDesc* pass = gfx_api::context::get().activePassDesc();
+				ASSERT(pass != nullptr, "bind_storage_buffers without an active pass");
+				if (pass == nullptr)
+				{
+					return;
+				}
+				for (const buffer* buf : bound)
+				{
+					bool declared = false;
+					for (const ComputeBufferUse& entry : pass->storageBuffers)
+					{
+						if (entry.buf == buf && buf != nullptr)
+						{
+							declared = true;
+							break;
+						}
+					}
+					ASSERT(declared, "storage buffer is not declared on the compute pass");
+					if (!declared)
+					{
+						return;
+					}
+				}
+			}
+			auto* compute = dynamic_cast<compute_pipeline_state_object*>(pso);
+			ASSERT_OR_RETURN(, compute != nullptr && !compute->broken, "compute pipeline is not bound");
+			compute->bind_storage_buffers(storage_buffer_descriptions(), { args... });
+		}
+
+	private:
+		static bool computePassDeclares(const abstract_texture* const* bound, size_t count, bool sampled)
+		{
+			if (count == 0)
+			{
+				return true;
+			}
+			const RenderPassDesc* pass = gfx_api::context::get().activePassDesc();
+			ASSERT(pass != nullptr, "compute bind without an active pass");
+			if (pass == nullptr)
+			{
+				return false;
+			}
+			const std::vector<ComputeImageUse>& declared = sampled ? pass->sampledInputs : pass->storageImages;
+			for (size_t i = 0; i < count; ++i)
+			{
+				bool found = false;
+				for (const ComputeImageUse& image : declared)
+				{
+					if (image.texture == bound[i] && image.texture != nullptr)
+					{
+						found = true;
+						break;
+					}
+				}
+				ASSERT(found, "compute image is not declared on the pass");
+				if (!found)
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+	public:
+
+		template<typename... Args>
+		void set_uniforms(Args&&... args)
+		{
+			static_assert(sizeof...(args) == std::tuple_size<UniformInputs>::value, "Wrong number of uniform inputs");
+			gfx_api::context::get().set_uniforms(0, { std::make_tuple(static_cast<const void*>(&args), sizeof(args))... });
+		}
+
+		template<typename... Args>
+		void set_uniforms_at(const size_t& first, Args&&... args)
+		{
+			gfx_api::context::get().set_uniforms(first, { std::make_tuple(static_cast<const void*>(&args), sizeof(args))... });
+		}
+
+		template<size_t slot, typename T>
+		void set_uniforms_at(const T& data, size_t size)
+		{
+			static_assert(slot < std::tuple_size<UniformInputs>::value, "Uniform slot is out of range for this pipeline");
+			static_assert(std::is_same<typename std::tuple_element<slot, UniformInputs>::type, T>::value, "Wrong uniform block type for this slot");
+			ASSERT(size <= sizeof(T), "size (%zu) exceeds the block (%zu)", size, sizeof(T));
+			gfx_api::context::get().set_uniforms(slot, { std::make_tuple(static_cast<const void*>(&data), size) });
+		}
+
+		template<size_t slot, typename T>
+		void set_uniforms_at(const T& data)
+		{
+			static_assert(slot < std::tuple_size<UniformInputs>::value, "Uniform slot is out of range for this pipeline");
+			static_assert(std::is_same<typename std::tuple_element<slot, UniformInputs>::type, T>::value, "Wrong uniform block type for this slot");
+			gfx_api::context::get().set_uniforms(slot, { std::make_tuple(static_cast<const void*>(&data), sizeof(T)) });
+		}
+
+		template<size_t slot, typename T>
+		void set_uniforms_at(const frame_uniform_block_ref<T>& ref)
+		{
+			static_assert(slot < std::tuple_size<UniformInputs>::value, "Uniform slot is out of range for this pipeline");
+			static_assert(std::is_same<typename std::tuple_element<slot, UniformInputs>::type, T>::value, "Wrong uniform block type for this slot");
+			gfx_api::context::get().set_frame_uniform_at(slot, ref.allocation(), std::type_index(typeid(T)));
+		}
+
+		void dispatch(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ = 1)
+		{
+			ASSERT(gfx_api::context::get().isComputePassActive(), "dispatch outside a compute pass");
+			gfx_api::context::get().dispatch_compute(groupsX, groupsY, groupsZ);
+		}
+
+		void dispatch_covering(uint32_t threadsX, uint32_t threadsY, uint32_t threadsZ = 1)
+		{
+			ASSERT(threadsX >= 1 && threadsY >= 1 && threadsZ >= 1, "compute dispatch axis is 0");
+			const shader_local_size local = shader_catalog(Shader).local_size;
+			dispatch(groups(threadsX, local.x), groups(threadsY, local.y), groups(threadsZ, local.z));
+		}
+
+		/// Build this pipeline ahead of its first use
+		static void prewarm()
+		{
+			get();
+		}
+
+		bool recompile()
+		{
+			ASSERT(shader_is_compute(shader_catalog(Shader)), "compute_pipeline_helper requires a compute catalog row");
+			// texture_input and the storage inputs have const members, so the vectors are copy-constructed, not assigned.
+			compute_pipeline_create_info info{
+				Shader,
+				untuple_typeinfo(UniformInputs{}),
+				untuple_block_names(UniformInputs{}),
+				sampled_descriptions(),
+				storage_image_descriptions(),
+				storage_buffer_descriptions()
+			};
+			for (size_t i = 0; i < info.sampled.size(); ++i)
+			{
+				ASSERT(info.sampled[i].id == i, "Sampled texture %zu declares unit %zu", i, info.sampled[i].id);
+				ASSERT(info.sampled[i].id < kMaxComputeSlotsPerKind, "Sampled texture unit %zu is out of range", info.sampled[i].id);
+				ASSERT(info.sampled[i].stage == shader_stage::compute, "Compute sampled texture must use shader_stage::compute");
+			}
+			// Every handle the helper holds names the same backend pipeline, so a pending one can serve as
+			// `existing` before the first bind.
+			pipeline_state_object* existing = (pso != nullptr) ? pso : nextpso;
+			pipeline_state_object* built = gfx_api::context::get().build_compute_pipeline(existing, info);
+			const bool ok = built != nullptr && !built->broken;
+			if (!ok && nextpso != nullptr && !nextpso->broken)
+			{
+				// Keep a working rebuild that is still waiting for bind().
+				delete built;
+				return false;
+			}
+			// bind() never swaps in a failed attempt, so it's deleted here.
+			delete nextpso;
+			nextpso = built;
+			return ok;
+		}
+
+	private:
+		static_assert(tuple_sampled_are_compute<SampledInputs>::value, "compute sampled textures must use shader_stage::compute");
+
+		pipeline_state_object* pso = nullptr;
+		pipeline_state_object* nextpso = nullptr;
+
+		compute_pipeline_helper()
+		{
+			recompile();
+		}
+
+		static uint32_t groups(uint32_t threads, uint32_t local)
+		{
+			ASSERT(local > 0, "compute local size is 0");
+			return (threads + local - 1u) / local;
+		}
+
+		template<typename Output, typename... Args>
+		static std::vector<Output> untuple(const std::tuple<Args...>&)
+		{
+			return std::vector<Output>({ Args::get_desc()... });
+		}
+
+		static const std::vector<texture_input>& sampled_descriptions()
+		{
+			static const std::vector<texture_input> descriptions = untuple<texture_input>(SampledInputs{});
+			return descriptions;
+		}
+
+		static const std::vector<storage_image_input>& storage_image_descriptions()
+		{
+			static const std::vector<storage_image_input> descriptions = untuple<storage_image_input>(StorageImageInputs{});
+			return descriptions;
+		}
+
+		static const std::vector<storage_buffer_input>& storage_buffer_descriptions()
+		{
+			static const std::vector<storage_buffer_input> descriptions = untuple<storage_buffer_input>(StorageBufferInputs{});
+			return descriptions;
+		}
+
+		template<typename... Args>
+		std::vector<std::type_index> untuple_typeinfo(const std::tuple<Args...>&) const
+		{
+			return std::vector<std::type_index>({ std::type_index(typeid(Args))... });
+		}
+
+		template<typename... Args>
 		static std::vector<const char*> untuple_block_names(const std::tuple<Args...>&)
 		{
 			return std::vector<const char*>({ uniform_block_name<Args>::value... });
@@ -1332,10 +1828,12 @@ namespace gfx_api
 		/// Gain on additive effects' bright cores (0 = none)
 		float additiveCoreBoost = 0.f;
 		float pad2 = 0.f;
+		glm::vec4 contactShadowUvScaleClamp{1.f, 1.f, 1.f, 1.f};
 		// The bucket table is last because its length follows the grid dimension, which may become variable.
 		// (Anything placed after it would shift whenever that changed.)
 		std::array<glm::ivec4, max_bucket_dimension * max_bucket_dimension> bucketOffsetAndSize;
 	};
+	static_assert(offsetof(Draw3DShapeInstancedGlobalUniforms, contactShadowUvScaleClamp) % 16 == 0, "Instanced contact-shadow UV clamp must sit where std140 puts a vec4");
 	static_assert(offsetof(Draw3DShapeInstancedGlobalUniforms, bucketOffsetAndSize) % 16 == 0, "Instanced bucket table must sit where std140 puts it");
 
 	// Only change per mesh
@@ -1456,10 +1954,14 @@ namespace gfx_api
 		int bucketDimensionUsed;
 		/// 1 when linear lighting is on
 		int linearLighting = 0;
+		// bucketDimensionUsed begins 8 bytes into a 16-byte slot, so this int
+		// finishes that slot and the vec4 below starts where std140 puts it.
+		glm::vec4 contactShadowUvScaleClamp{1.f, 1.f, 1.f, 1.f};
 		// The bucket table is last because its length follows the grid dimension, which may become variable.
 		// (Anything placed after it would shift whenever that changed.)
 		std::array<glm::ivec4, max_bucket_dimension * max_bucket_dimension> bucketOffsetAndSize;
 	};
+	static_assert(offsetof(TerrainCombinedUniforms, contactShadowUvScaleClamp) % 16 == 0, "Terrain contact-shadow UV clamp must sit where std140 puts a vec4");
 	static_assert(offsetof(TerrainCombinedUniforms, bucketOffsetAndSize) % 16 == 0, "Terrain bucket table must sit where std140 puts it");
 	static_assert(WZ_MAX_SHADOW_CASCADES <= 4, "Packing the ShadowMapCascadeSplits into a vec4 won't work...");
 

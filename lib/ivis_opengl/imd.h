@@ -61,6 +61,8 @@ struct iIMDShapeTextures;
 //*************************************************************************
 
 void modelShutdown();
+/// Bumped by every modelShutdown(): any model pointer obtained under an older generation is gone
+size_t modelCacheGeneration();
 
 void modelUpdateTilesetIdx(size_t tilesetIdx);
 
@@ -68,6 +70,11 @@ void modelUpdateTilesetIdx(size_t tilesetIdx);
 void enumerateLoadedModels(const std::function<void (const std::string& modelName, iIMDBaseShape& model)>& func);
 
 LoadingTask<> imdLoadLevelTexturesTask(ResourceLoadingController& controller, const iIMDShape& s, size_t tilesetIdx, iIMDShapeTextures& output);
+/// Starts preparing the textures of the models loaded so far, and of those loaded from now on, for this
+/// tileset, in the background (see iV_PrefetchTexturePages()), ahead of preloadAllModelTexturesTask(),
+/// which ends the prefetch (as does modelEndTexturePrefetch(), or shutting the models down)
+void modelPrefetchTextures(size_t tilesetIdx);
+void modelEndTexturePrefetch();
 LoadingTask<> preloadAllModelTexturesTask(ResourceLoadingController& controller);
 
 /// Get filename of model pointer. This is really slow, so do not abuse for logging

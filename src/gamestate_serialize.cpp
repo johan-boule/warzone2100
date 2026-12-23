@@ -80,6 +80,7 @@
 #include "qtscript.h"
 #include "hci.h"             // resolveReticuleCallbacks
 #include "message.h"
+#include "objectives.h"
 #include "messagedef.h"
 #include "multiplay.h" // CreateBeaconViewData
 #include "multistat.h" // PLAYERSTATS, get/setMultiStats
@@ -100,6 +101,8 @@
 
 #include <vector>
 #include <algorithm>
+#include <functional>
+#include <limits>
 #include <map>
 #include <type_traits>
 #include <array>
@@ -108,6 +111,7 @@
 #include <unordered_set>
 #include <cstdlib>
 #include <queue>
+#include <concepts>
 
 static void to_json(nlohmann::ordered_json &j, const CorridorGateCarry &carry)
 {
@@ -517,38 +521,93 @@ static void reapplyPowerQueue(const nlohmann::ordered_json &j)
 }
 
 // MARK: - Section: research + default component availability
+// Stored by ID, so a savegame still loads after research topics or components were added or removed.
+// Entries added start as in a new game, and those removed are dropped.
+// Version 1 (by position) is still read, and must match the data loaded exactly.
 
-constexpr uint32_t RESEARCH_SECTION_VERSION = 1;
+constexpr uint32_t RESEARCH_SECTION_VERSION = 2;
+
+// The index of each stat by ID
+template<typename Stats>
+static std::unordered_map<std::string, size_t> indexStatsById(const Stats &stats, size_t count)
+{
+	std::unordered_map<std::string, size_t> index;
+	index.reserve(count);
+	for (size_t i = 0; i < count; ++i)
+	{
+		index.emplace(stats[i].id.toUtf8(), i);
+	}
+	return index;
+}
+
+// Logs the entries a restore by ID dropped (no longer in the data) and those it had none for (added since)
+static void logRestoredById(const char *what, size_t dropped, size_t added)
+{
+	if (dropped > 0 || added > 0)
+	{
+		debug(LOG_INFO, "Savegame %s matched by ID: %zu no longer exist and were dropped, %zu added since start as in a new game",
+			what, dropped, added);
+	}
+}
+
+// entry[key], which must have MAX_PLAYERS entries
+static const nlohmann::ordered_json &perPlayerArray(const nlohmann::ordered_json &entry, const char *key, const char *section)
+{
+	const nlohmann::ordered_json &arr = entry.at(key);
+	if (!arr.is_array() || arr.size() != MAX_PLAYERS)
+	{
+		throw StateError(std::string(section) + ": " + key + " must have MAX_PLAYERS entries");
+	}
+	return arr;
+}
+
+// A default component (aDefaultSensor, ...) as its stat ID
+// (or as its index when no stats of the type are loaded, as in the headless self-test, where it's never used)
+template<typename Stats>
+static nlohmann::ordered_json writeDefaultComponent(const Stats &stats, UDWORD index)
+{
+	if (index < stats.size())
+	{
+		return stats[index].id.toUtf8();
+	}
+	return index;
+}
 
 static nlohmann::ordered_json writeResearch()
 {
 	nlohmann::ordered_json j = nlohmann::ordered_json::object();
 	j["version"] = RESEARCH_SECTION_VERSION;
 
-	nlohmann::ordered_json jplayers = nlohmann::ordered_json::array();
-	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+	nlohmann::ordered_json jtopics = nlohmann::ordered_json::array();
+	for (size_t t = 0; t < asResearch.size(); ++t)
 	{
-		nlohmann::ordered_json jtopics = nlohmann::ordered_json::array();
-		for (const PLAYER_RESEARCH &r : asPlayerResList[p])
+		nlohmann::ordered_json jpoints = nlohmann::ordered_json::array();
+		nlohmann::ordered_json jstatus = nlohmann::ordered_json::array();
+		nlohmann::ordered_json jpossible = nlohmann::ordered_json::array();
+		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
 		{
-			nlohmann::ordered_json jt = nlohmann::ordered_json::object();
-			jt["points"] = r.currentPoints;
-			jt["status"] = r.ResearchStatus;
-			jt["possible"] = r.possible;
-			jtopics.push_back(std::move(jt));
+			const PLAYER_RESEARCH &r = asPlayerResList[p][t];
+			jpoints.push_back(r.currentPoints);
+			jstatus.push_back(r.ResearchStatus);
+			jpossible.push_back(r.possible);
 		}
-		jplayers.push_back(std::move(jtopics));
+		nlohmann::ordered_json jt = nlohmann::ordered_json::object();
+		jt["id"] = asResearch[t].id.toUtf8();
+		jt["points"] = std::move(jpoints);
+		jt["status"] = std::move(jstatus);
+		jt["possible"] = std::move(jpossible);
+		jtopics.push_back(std::move(jt));
 	}
-	j["players"] = std::move(jplayers);
+	j["topics"] = std::move(jtopics);
 
 	nlohmann::ordered_json jsensor = nlohmann::ordered_json::array();
 	nlohmann::ordered_json jecm = nlohmann::ordered_json::array();
 	nlohmann::ordered_json jrepair = nlohmann::ordered_json::array();
 	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
 	{
-		jsensor.push_back(aDefaultSensor[p]);
-		jecm.push_back(aDefaultECM[p]);
-		jrepair.push_back(aDefaultRepair[p]);
+		jsensor.push_back(writeDefaultComponent(asSensorStats, aDefaultSensor[p]));
+		jecm.push_back(writeDefaultComponent(asECMStats, aDefaultECM[p]));
+		jrepair.push_back(writeDefaultComponent(asRepairStats, aDefaultRepair[p]));
 	}
 	nlohmann::ordered_json jdef = nlohmann::ordered_json::object();
 	jdef["sensor"] = std::move(jsensor);
@@ -559,58 +618,98 @@ static nlohmann::ordered_json writeResearch()
 	return j;
 }
 
-// replayUpgrades: re-apply the upgrade effects of the completed research, for documents without an upgrades
-// section (written before it existed).
+// Sets a player's state of research topic t.
+// replayUpgrades re-applies the upgrade effects of completed research, for documents without an upgrades section.
+static void readResearchTopic(size_t t, unsigned p, uint32_t points, uint8_t status, uint8_t possible, bool replayUpgrades)
+{
+	PLAYER_RESEARCH &r = asPlayerResList[p][t];
+	const bool resAlreadyCompleted = IsResearchCompleted(&r);
+	r.currentPoints = points;
+	r.ResearchStatus = status;
+	r.possible = possible;
+	// Documents without an upgrades section: re-apply the UPGRADE EFFECTS of completed research.
+	// The derived upgrade values (structure/component power, research, production, body, ...) live
+	// in the global stat tables and, on a cold load, start at their un-researched defaults. Without
+	// this a loaded game runs with wrong rates - i.e. getBuildingPowerPoints (upgrade.power +
+	// upgrade.modulePower*capacity) is too low, so power generation, economy and research progress
+	// all diverge. Mirrors loadSaveResearch. The !resAlreadyCompleted guard avoids double-applying
+	// when the research is already applied in the live globals (the in-process round-trip).
+	// This replay is approximate: it misses upgrades set directly by scripts, and does not take back
+	// research completed after the snapshot (in-process restore). It raises no eventResearched and
+	// does not count the topics in the player stats again: the saving game already did both.
+	if (replayUpgrades && IsResearchCompleted(&r) && !resAlreadyCompleted)
+	{
+		researchResultRestore(static_cast<UDWORD>(t), static_cast<UBYTE>(p));
+	}
+}
+
+// replayUpgrades: as for readResearchTopic
 static void readResearch(const nlohmann::ordered_json &j, uint32_t version, bool replayUpgrades)
 {
-	if (version != RESEARCH_SECTION_VERSION)
+	if (version != 1 && version != RESEARCH_SECTION_VERSION)
 	{
 		throw StateError("unsupported research section version");
 	}
 
-	const nlohmann::ordered_json &jplayers = j.at("players");
-	if (!jplayers.is_array() || jplayers.size() != MAX_PLAYERS)
+	if (version == 1)
 	{
-		throw StateError("research.players must have MAX_PLAYERS entries");
-	}
-	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
-	{
-		const nlohmann::ordered_json &jtopics = jplayers[p];
-		if (!jtopics.is_array())
+		const nlohmann::ordered_json &jplayers = j.at("players");
+		if (!jplayers.is_array() || jplayers.size() != MAX_PLAYERS)
 		{
-			throw StateError("research.players entry must be an array");
+			throw StateError("research.players must have MAX_PLAYERS entries");
 		}
-		// The topic count must match the loaded research definitions (same research data/mods).
-		if (jtopics.size() != asPlayerResList[p].size())
+		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
 		{
-			throw StateError("research topic count mismatch (different research data/mods?)");
-		}
-		for (size_t t = 0; t < jtopics.size(); ++t)
-		{
-			PLAYER_RESEARCH &r = asPlayerResList[p][t];
-			const bool resAlreadyCompleted = IsResearchCompleted(&r);
-			r.currentPoints = jtopics[t].at("points").get<uint32_t>();
-			r.ResearchStatus = jtopics[t].at("status").get<uint8_t>();
-			r.possible = jtopics[t].at("possible").get<uint8_t>();
-			// Documents without an upgrades section: re-apply the UPGRADE EFFECTS of completed research.
-			// The derived upgrade values (structure/component power, research, production, body, ...) live
-			// in the global stat tables and, on a cold load, start at their un-researched defaults. Without
-			// this a loaded game runs with wrong rates - i.e. getBuildingPowerPoints (upgrade.power +
-			// upgrade.modulePower*capacity) is too low, so power generation, economy and research progress
-			// all diverge. Mirrors loadSaveResearch. The !resAlreadyCompleted guard avoids double-applying
-			// when the research is already applied in the live globals (the in-process round-trip).
-			// This replay is approximate: it misses upgrades set directly by scripts, and does not take back
-			// research completed after the snapshot (in-process restore). It raises no eventResearched and
-			// does not count the topics in the player stats again: the saving game already did both.
-			if (replayUpgrades && IsResearchCompleted(&r) && !resAlreadyCompleted)
+			const nlohmann::ordered_json &jtopics = jplayers[p];
+			if (!jtopics.is_array())
 			{
-				researchResultRestore(static_cast<UDWORD>(t), static_cast<UBYTE>(p));
+				throw StateError("research.players entry must be an array");
+			}
+			// The topic count must match the loaded research definitions (same research data/mods).
+			if (jtopics.size() != asPlayerResList[p].size())
+			{
+				throw StateError("research topic count mismatch (different research data/mods?)");
+			}
+			for (size_t t = 0; t < jtopics.size(); ++t)
+			{
+				readResearchTopic(t, p, jtopics[t].at("points").get<uint32_t>(), jtopics[t].at("status").get<uint8_t>(),
+					jtopics[t].at("possible").get<uint8_t>(), replayUpgrades);
 			}
 		}
 	}
+	else
+	{
+		const nlohmann::ordered_json &jtopics = j.at("topics");
+		if (!jtopics.is_array())
+		{
+			throw StateError("research.topics must be an array");
+		}
+		const auto indexById = indexStatsById(asResearch, asResearch.size());
+		size_t restored = 0;
+		size_t dropped = 0;
+		for (const nlohmann::ordered_json &jt : jtopics)
+		{
+			const auto found = indexById.find(jt.at("id").get<std::string>());
+			if (found == indexById.end())
+			{
+				++dropped;
+				continue;
+			}
+			++restored;
+			const nlohmann::ordered_json &jpoints = perPlayerArray(jt, "points", "research.topics");
+			const nlohmann::ordered_json &jstatus = perPlayerArray(jt, "status", "research.topics");
+			const nlohmann::ordered_json &jpossible = perPlayerArray(jt, "possible", "research.topics");
+			for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+			{
+				readResearchTopic(found->second, p, jpoints[p].get<uint32_t>(), jstatus[p].get<uint8_t>(),
+					jpossible[p].get<uint8_t>(), replayUpgrades);
+			}
+		}
+		logRestoredById("research topics", dropped, asResearch.size() - restored);
+	}
 
 	const nlohmann::ordered_json &jdef = j.at("defaults");
-	const auto readDefaults = [&jdef](const char *key, UDWORD (&dst)[MAX_PLAYERS], size_t statCount)
+	const auto readDefaults = [&jdef](const char *key, UDWORD (&dst)[MAX_PLAYERS], const auto &stats)
 	{
 		const nlohmann::ordered_json &arr = jdef.at(key);
 		if (!arr.is_array() || arr.size() != MAX_PLAYERS)
@@ -619,20 +718,32 @@ static void readResearch(const nlohmann::ordered_json &j, uint32_t version, bool
 		}
 		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
 		{
+			if (arr[p].is_string())
+			{
+				const WzString id = WzString::fromUtf8(arr[p].get<std::string>());
+				const auto found = std::find_if(stats.begin(), stats.end(), [&id](const auto &s) { return s.id == id; });
+				if (found == stats.end())
+				{
+					debug(LOG_INFO, "research.defaults: %s %s no longer exists, keeping the default of a new game", key, id.toUtf8().c_str());
+					continue;
+				}
+				dst[p] = static_cast<UDWORD>(found - stats.begin());
+				continue;
+			}
 			const UDWORD idx = arr[p].get<UDWORD>();
 			// The index is used to index the stat table later. Validate only when stats of this type are
-			// loaded (statCount == 0 is the degenerate no-data case, i.e. the headless self-test, where
+			// loaded (an empty table is the degenerate no-data case, i.e. the headless self-test, where
 			// the default is inert and never dereferenced).
-			if (statCount > 0 && idx >= statCount)
+			if (!stats.empty() && idx >= stats.size())
 			{
 				throw StateError("research.defaults component index out of range");
 			}
 			dst[p] = idx;
 		}
 	};
-	readDefaults("sensor", aDefaultSensor, asSensorStats.size());
-	readDefaults("ecm", aDefaultECM, asECMStats.size());
-	readDefaults("repair", aDefaultRepair, asRepairStats.size());
+	readDefaults("sensor", aDefaultSensor, asSensorStats);
+	readDefaults("ecm", aDefaultECM, asECMStats);
+	readDefaults("repair", aDefaultRepair, asRepairStats);
 }
 
 // MARK: - Section: stat upgrades
@@ -640,6 +751,18 @@ static void readResearch(const nlohmann::ordered_json &j, uint32_t version, bool
 // change through Upgrades[player]), and the research bookkeeping kept next to them.
 // Saved as the fields that differ from the stat's base values.
 // The structure build limit is part of the same table, but has its own section (limits).
+//
+// An in-process restore (rewind, replay seek) applies the saved tables and bookkeeping as they are.
+// A cold load instead replays the completed research with the stats and research data loaded then
+// (replayResearchUpgradeTables), so research results or base stats changed since the save take effect.
+// It then adds the remainder that disk saves hold (remainder), what the tables and bookkeeping held beyond that
+// replay when the game was saved (upgrades set by scripts, research completed more than once, rounding).
+// With the same data, that gives back the saved tables exactly.
+// The saved tables then only tell whether the result differs.
+// Disk saves also hold the base values they were saved with (base),
+// which with the saved tables give the absolute values even where a base value has changed since.
+// When the result differs, it's logged and existing droids and structures are adjusted (adjustObjectsToRecomputedUpgrades).
+// The self-repair flags are restored either way.
 
 constexpr uint32_t UPGRADES_SECTION_VERSION = 1;
 
@@ -798,7 +921,7 @@ static void readUpgradeTable(const nlohmann::ordered_json &arr, const char *tabl
 		const auto found = indexById.find(id);
 		if (found == indexById.end())
 		{
-			throw StateError(std::string("upgrades.") + table + ": unknown stat id " + id + " (different stats/mods?)");
+			continue; // a stat that no longer exists (the availability section logs it)
 		}
 		const unsigned player = entry.at("player").get<unsigned>();
 		if (player >= MAX_PLAYERS)
@@ -822,21 +945,403 @@ static void readUpgradeTable(const nlohmann::ordered_json &arr, const char *tabl
 	}
 }
 
-static nlohmann::ordered_json writeUpgrades()
+// Calls f(name, stats, count, visit, assign, table) for each upgrade table, in the saved order.
+// assign(stat, player, u) sets the player's upgrades of the stat to u
+// (for structures all but the limit, which the limits section restores).
+// table(tables) is the table's entries in a wzapi::UpgradeTables.
+template<typename F>
+static void forEachUpgradeTable(F &&f)
+{
+	const auto assign = [](auto &stats, unsigned p, const auto &u) { stats.upgrade[p] = u; };
+	f("Body", asBodyStats.data(), asBodyStats.size(), [](auto &u, auto &&v) { visitBodyUpgrade(u, v); }, assign, [](auto &t) -> auto & { return t.body; });
+	f("Brain", asBrainStats.data(), asBrainStats.size(), [](auto &u, auto &&v) { visitBrainUpgrade(u, v); }, assign, [](auto &t) -> auto & { return t.brain; });
+	f("Propulsion", asPropulsionStats.data(), asPropulsionStats.size(), [](auto &u, auto &&v) { visitPropulsionUpgrade(u, v); }, assign, [](auto &t) -> auto & { return t.propulsion; });
+	f("Sensor", asSensorStats.data(), asSensorStats.size(), [](auto &u, auto &&v) { visitRangeUpgrade(u, v); }, assign, [](auto &t) -> auto & { return t.sensor; });
+	f("ECM", asECMStats.data(), asECMStats.size(), [](auto &u, auto &&v) { visitRangeUpgrade(u, v); }, assign, [](auto &t) -> auto & { return t.ecm; });
+	f("Repair", asRepairStats.data(), asRepairStats.size(), [](auto &u, auto &&v) { visitRepairUpgrade(u, v); }, assign, [](auto &t) -> auto & { return t.repair; });
+	f("Weapon", asWeaponStats.data(), asWeaponStats.size(), [](auto &u, auto &&v) { visitWeaponUpgrade(u, v); }, assign, [](auto &t) -> auto & { return t.weapon; });
+	f("Construct", asConstructStats.data(), asConstructStats.size(), [](auto &u, auto &&v) { visitConstructUpgrade(u, v); }, assign, [](auto &t) -> auto & { return t.construct; });
+	f("Building", asStructureStats, numStructureStats, [](auto &u, auto &&v) { visitStructureUpgrade(u, v); },
+		[](STRUCTURE_STATS &stats, unsigned p, const auto &u)
+		{
+			const unsigned limit = stats.upgrade[p].limit;
+			stats.upgrade[p] = u;
+			stats.upgrade[p].limit = limit;
+		},
+		[](auto &t) -> auto & { return t.structure; });
+}
+
+// live minus replayed, for a value of an upgrade field in saved form (an integer or an array of integers).
+// Null if they're equal.
+static nlohmann::ordered_json upgradeDelta(const nlohmann::ordered_json &live, const nlohmann::ordered_json &replayed)
+{
+	if (live.is_array())
+	{
+		nlohmann::ordered_json d = nlohmann::ordered_json::array();
+		bool any = false;
+		for (size_t x = 0; x < live.size(); ++x)
+		{
+			const int64_t v = live[x].get<int64_t>() - (x < replayed.size() ? replayed[x].get<int64_t>() : 0);
+			any = any || v != 0;
+			d.push_back(v);
+		}
+		return any ? d : nlohmann::ordered_json();
+	}
+	const int64_t v = live.get<int64_t>() - replayed.get<int64_t>();
+	return v != 0 ? nlohmann::ordered_json(v) : nlohmann::ordered_json();
+}
+
+template<std::integral T>
+static void addUpgradeDelta(T &field, const nlohmann::ordered_json &delta)
+{
+	static_assert(sizeof(T) < sizeof(int64_t), "upgrade fields are expected to fit in an int64_t with room to add");
+	const int64_t v = static_cast<int64_t>(field) + delta.get<int64_t>();
+	field = static_cast<T>(std::clamp<int64_t>(v, std::numeric_limits<T>::min(), std::numeric_limits<T>::max()));
+}
+
+static void addUpgradeDelta(std::vector<int> &field, const nlohmann::ordered_json &delta)
+{
+	if (!delta.is_array())
+	{
+		throw StateError("upgrades.remainder: an array field's difference must be an array");
+	}
+	for (size_t x = 0; x < field.size() && x < delta.size(); ++x)
+	{
+		addUpgradeDelta(field[x], delta[x]);
+	}
+}
+
+// The remainder of a table: an entry per (stat, player) whose live upgrades differ from replayed
+// (entry index * MAX_PLAYERS + player), holding the differences of those fields.
+template<typename Stats, typename Upgrade, typename Visit>
+static nlohmann::ordered_json writeUpgradeRemainderTable(const Stats *stats, size_t count, const std::vector<Upgrade> &replayed, Visit visit)
+{
+	std::vector<nlohmann::ordered_json> replayedValues;
+	nlohmann::ordered_json arr = nlohmann::ordered_json::array();
+	for (size_t i = 0; i < count; ++i)
+	{
+		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+		{
+			replayedValues.clear();
+			visit(replayed[i * MAX_PLAYERS + p], [&replayedValues](const char *, const auto &value) { replayedValues.emplace_back(value); });
+			nlohmann::ordered_json entry;
+			size_t field = 0;
+			visit(stats[i].upgrade[p], [&](const char *name, const auto &value)
+			{
+				nlohmann::ordered_json d = upgradeDelta(nlohmann::ordered_json(value), replayedValues[field++]);
+				if (!d.is_null())
+				{
+					if (entry.is_null())
+					{
+						entry = nlohmann::ordered_json::object();
+						entry["id"] = stats[i].id.toUtf8();
+						entry["player"] = p;
+					}
+					entry[name] = std::move(d);
+				}
+			});
+			if (!entry.is_null())
+			{
+				arr.push_back(std::move(entry));
+			}
+		}
+	}
+	return arr;
+}
+
+// Adds a table's remainder to replayed (entry index * MAX_PLAYERS + player), skipping stats that no longer exist.
+template<typename Stats, typename Upgrade, typename Visit>
+static void addUpgradeRemainderTable(const nlohmann::ordered_json &arr, const char *table, const Stats *stats, size_t count, std::vector<Upgrade> &replayed, Visit visit)
+{
+	if (!arr.is_array())
+	{
+		throw StateError(std::string("upgrades.remainder.") + table + " must be an array");
+	}
+	std::unordered_map<std::string, size_t> indexById;
+	for (size_t i = 0; i < count; ++i)
+	{
+		indexById.emplace(stats[i].id.toUtf8(), i);
+	}
+	for (const nlohmann::ordered_json &entry : arr)
+	{
+		const std::string id = entry.at("id").get<std::string>();
+		const auto found = indexById.find(id);
+		if (found == indexById.end())
+		{
+			continue;
+		}
+		const unsigned player = entry.at("player").get<unsigned>();
+		if (player >= MAX_PLAYERS)
+		{
+			throw StateError(std::string("upgrades.remainder.") + table + ": player out of range");
+		}
+		size_t applied = 0;
+		visit(replayed[found->second * MAX_PLAYERS + player], [&entry, &applied](const char *name, auto &field)
+		{
+			const auto delta = entry.find(name);
+			if (delta != entry.end())
+			{
+				addUpgradeDelta(field, *delta);
+				++applied;
+			}
+		});
+		if (applied + 2 != entry.size()) // id, player and known fields only
+		{
+			throw StateError(std::string("upgrades.remainder.") + table + ": unknown upgrade field for " + id);
+		}
+	}
+}
+
+// live minus replayed per key of a bookkeeping map (key -> integer), null for a key only replayed has.
+// Adding them to replayed gives back live exactly.
+template<typename Map>
+static nlohmann::ordered_json bookkeepingDelta(const Map &live, const Map &replayed)
+{
+	nlohmann::ordered_json d = nlohmann::ordered_json::object();
+	for (const auto &kv : live)
+	{
+		const auto found = replayed.find(kv.first);
+		if (found == replayed.end() || found->second != kv.second)
+		{
+			d[kv.first] = static_cast<int64_t>(kv.second) - (found == replayed.end() ? 0 : static_cast<int64_t>(found->second));
+		}
+	}
+	for (const auto &kv : replayed)
+	{
+		if (live.find(kv.first) == live.end())
+		{
+			d[kv.first] = nullptr;
+		}
+	}
+	return d;
+}
+
+template<typename Map>
+static void addBookkeepingDelta(Map &map, const nlohmann::ordered_json &delta)
+{
+	using Value = typename Map::mapped_type;
+	if (!delta.is_object())
+	{
+		throw StateError("upgrades.remainder: a bookkeeping difference must be an object");
+	}
+	for (auto it = delta.begin(); it != delta.end(); ++it)
+	{
+		if (it.value().is_null())
+		{
+			map.erase(it.key());
+			continue;
+		}
+		Value &value = map[it.key()];
+		const int64_t v = static_cast<int64_t>(value) + it.value().get<int64_t>();
+		value = static_cast<Value>(std::clamp<int64_t>(v, std::numeric_limits<Value>::min(), std::numeric_limits<Value>::max()));
+	}
+}
+
+// The remainder of one player's bookkeeping (empty if none)
+static nlohmann::ordered_json writeBookkeepingRemainder(const ResearchUpgradeBookkeeping &live, const ResearchUpgradeBookkeeping &replayed)
+{
+	nlohmann::ordered_json j = nlohmann::ordered_json::object();
+	const auto add = [&j](const char *name, nlohmann::ordered_json d) { if (!d.empty()) { j[name] = std::move(d); } };
+	add("armourUpgrades", bookkeepingDelta(live.numBodyClassArmourUpgrades, replayed.numBodyClassArmourUpgrades));
+	add("thermalUpgrades", bookkeepingDelta(live.numBodyClassThermalUpgrades, replayed.numBodyClassThermalUpgrades));
+	add("weaponImpactUpgrades", bookkeepingDelta(live.numWeaponImpactClassUpgrades, replayed.numWeaponImpactClassUpgrades));
+	nlohmann::ordered_json raw = nlohmann::ordered_json::object();
+	static const std::map<std::string, int64_t> none;
+	for (const auto &comp : live.rawUpgradeChange)
+	{
+		const auto found = replayed.rawUpgradeChange.find(comp.first);
+		nlohmann::ordered_json d = bookkeepingDelta(comp.second, found == replayed.rawUpgradeChange.end() ? none : found->second);
+		if (!d.empty() || found == replayed.rawUpgradeChange.end())
+		{
+			raw[comp.first] = std::move(d);
+		}
+	}
+	for (const auto &comp : replayed.rawUpgradeChange)
+	{
+		if (live.rawUpgradeChange.find(comp.first) == live.rawUpgradeChange.end())
+		{
+			raw[comp.first] = nullptr;
+		}
+	}
+	add("rawUpgradeChange", std::move(raw));
+	return j;
+}
+
+static void addBookkeepingRemainder(ResearchUpgradeBookkeeping &b, const nlohmann::ordered_json &j)
+{
+	if (j.contains("armourUpgrades")) { addBookkeepingDelta(b.numBodyClassArmourUpgrades, j.at("armourUpgrades")); }
+	if (j.contains("thermalUpgrades")) { addBookkeepingDelta(b.numBodyClassThermalUpgrades, j.at("thermalUpgrades")); }
+	if (j.contains("weaponImpactUpgrades")) { addBookkeepingDelta(b.numWeaponImpactClassUpgrades, j.at("weaponImpactUpgrades")); }
+	if (j.contains("rawUpgradeChange"))
+	{
+		const nlohmann::ordered_json &raw = j.at("rawUpgradeChange");
+		if (!raw.is_object())
+		{
+			throw StateError("upgrades.remainder: rawUpgradeChange must be an object");
+		}
+		for (auto it = raw.begin(); it != raw.end(); ++it)
+		{
+			if (it.value().is_null())
+			{
+				b.rawUpgradeChange.erase(it.key());
+			}
+			else
+			{
+				addBookkeepingDelta(b.rawUpgradeChange[it.key()], it.value());
+			}
+		}
+	}
+}
+
+// Disk saves: the remainder (the completed research is replayed into separate tables, not the game's)
+static nlohmann::ordered_json writeUpgradeRemainder()
+{
+	wzapi::UpgradeTables replayed = wzapi::UpgradeTables::fromBase();
+	std::vector<ResearchUpgradeBookkeeping> replayedBookkeeping;
+	replayResearchUpgradeTables(replayed, replayedBookkeeping);
+
+	nlohmann::ordered_json j = nlohmann::ordered_json::object();
+	nlohmann::ordered_json tables = nlohmann::ordered_json::object();
+	forEachUpgradeTable([&tables, &replayed](const char *name, const auto *stats, size_t count, auto visit, auto, auto table)
+	{
+		nlohmann::ordered_json arr = writeUpgradeRemainderTable(stats, count, table(replayed), visit);
+		if (!arr.empty())
+		{
+			tables[name] = std::move(arr);
+		}
+	});
+	j["tables"] = std::move(tables);
+	nlohmann::ordered_json players = nlohmann::ordered_json::array();
+	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+	{
+		nlohmann::ordered_json jp = writeBookkeepingRemainder(getResearchUpgradeBookkeeping(p), replayedBookkeeping[p]);
+		if (!jp.empty())
+		{
+			nlohmann::ordered_json entry = nlohmann::ordered_json::object();
+			entry["player"] = p;
+			entry.update(jp);
+			players.push_back(std::move(entry));
+		}
+	}
+	j["players"] = std::move(players);
+	return j;
+}
+
+// Disk saves: the base values of every stat, an entry per stat with its id and all the fields
+template<typename Stats, typename Visit>
+static nlohmann::ordered_json writeUpgradeBaseTable(const Stats *stats, size_t count, Visit visit)
+{
+	nlohmann::ordered_json arr = nlohmann::ordered_json::array();
+	for (size_t i = 0; i < count; ++i)
+	{
+		nlohmann::ordered_json entry = nlohmann::ordered_json::object();
+		entry["id"] = stats[i].id.toUtf8();
+		visit(stats[i].base, [&entry](const char *name, const auto &value) { entry[name] = value; });
+		arr.push_back(std::move(entry));
+	}
+	return arr;
+}
+
+// Reads the absolute upgrade tables a savegame held into saved (from wzapi::UpgradeTables::fromBase()):
+// its base values (arrBase), with the saved fields that differ from them (arr) on top.
+// arrBase is an array of writeUpgradeBaseTable entries, or null for a savegame without them
+// (the base values of the data loaded now then stand in).
+// Stats that no longer exist are skipped, and stats added since keep the base values loaded now.
+template<typename Stats, typename Visit, typename Table>
+static void readSavedUpgradeTable(const nlohmann::ordered_json &arr, const nlohmann::ordered_json *arrBase, const char *table,
+	const Stats *stats, size_t count, Table &saved, Visit visit)
+{
+	std::unordered_map<std::string, size_t> indexById;
+	for (size_t i = 0; i < count; ++i)
+	{
+		indexById.emplace(stats[i].id.toUtf8(), i);
+	}
+	const auto indexOf = [&indexById](const nlohmann::ordered_json &entry)
+	{
+		const auto found = indexById.find(entry.at("id").get<std::string>());
+		return found != indexById.end() ? found->second : SIZE_MAX;
+	};
+	const auto apply = [&visit](auto &u, const nlohmann::ordered_json &entry)
+	{
+		visit(u, [&entry](const char *name, auto &field)
+		{
+			const auto value = entry.find(name);
+			if (value != entry.end())
+			{
+				field = value->template get<std::remove_reference_t<decltype(field)>>();
+			}
+		});
+	};
+	if (arrBase != nullptr)
+	{
+		if (!arrBase->is_array())
+		{
+			throw StateError(std::string("upgrades.base.") + table + " must be an array");
+		}
+		for (const nlohmann::ordered_json &entry : *arrBase)
+		{
+			const size_t i = indexOf(entry);
+			if (i == SIZE_MAX)
+			{
+				continue;
+			}
+			for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+			{
+				apply(saved[i * MAX_PLAYERS + p], entry);
+			}
+		}
+	}
+	if (!arr.is_array())
+	{
+		throw StateError(std::string("upgrades.") + table + " must be an array");
+	}
+	for (const nlohmann::ordered_json &entry : arr)
+	{
+		const unsigned p = entry.at("player").get<unsigned>();
+		if (p >= MAX_PLAYERS)
+		{
+			throw StateError(std::string("upgrades.") + table + ": player out of range");
+		}
+		const size_t i = indexOf(entry);
+		if (i != SIZE_MAX)
+		{
+			apply(saved[i * MAX_PLAYERS + p], entry);
+		}
+	}
+}
+
+// The number of upgrade values (stat, player, field) that differ between two tables of a wzapi::UpgradeTables
+template<typename Table, typename Visit>
+static size_t countUpgradeTableDifferences(const Table &a, const Table &b, Visit visit)
+{
+	size_t differences = 0;
+	std::vector<nlohmann::ordered_json> values;
+	for (size_t k = 0; k < a.size(); ++k)
+	{
+		values.clear();
+		visit(a[k], [&values](const char *, const auto &value) { values.emplace_back(value); });
+		size_t field = 0;
+		visit(b[k], [&](const char *, const auto &value)
+		{
+			if (nlohmann::ordered_json(value) != values[field++])
+			{
+				++differences;
+			}
+		});
+	}
+	return differences;
+}
+
+static nlohmann::ordered_json writeUpgrades(bool forSavegame)
 {
 	nlohmann::ordered_json j = nlohmann::ordered_json::object();
 	j["version"] = UPGRADES_SECTION_VERSION;
 
 	nlohmann::ordered_json jtables = nlohmann::ordered_json::object();
-	jtables["Body"] = writeUpgradeTable(asBodyStats.data(), asBodyStats.size(), [](const auto &u, auto &&f) { visitBodyUpgrade(u, f); });
-	jtables["Brain"] = writeUpgradeTable(asBrainStats.data(), asBrainStats.size(), [](const auto &u, auto &&f) { visitBrainUpgrade(u, f); });
-	jtables["Propulsion"] = writeUpgradeTable(asPropulsionStats.data(), asPropulsionStats.size(), [](const auto &u, auto &&f) { visitPropulsionUpgrade(u, f); });
-	jtables["Sensor"] = writeUpgradeTable(asSensorStats.data(), asSensorStats.size(), [](const auto &u, auto &&f) { visitRangeUpgrade(u, f); });
-	jtables["ECM"] = writeUpgradeTable(asECMStats.data(), asECMStats.size(), [](const auto &u, auto &&f) { visitRangeUpgrade(u, f); });
-	jtables["Repair"] = writeUpgradeTable(asRepairStats.data(), asRepairStats.size(), [](const auto &u, auto &&f) { visitRepairUpgrade(u, f); });
-	jtables["Weapon"] = writeUpgradeTable(asWeaponStats.data(), asWeaponStats.size(), [](const auto &u, auto &&f) { visitWeaponUpgrade(u, f); });
-	jtables["Construct"] = writeUpgradeTable(asConstructStats.data(), asConstructStats.size(), [](const auto &u, auto &&f) { visitConstructUpgrade(u, f); });
-	jtables["Building"] = writeUpgradeTable(asStructureStats, numStructureStats, [](const auto &u, auto &&f) { visitStructureUpgrade(u, f); });
+	forEachUpgradeTable([&jtables](const char *name, const auto *stats, size_t count, auto visit, auto, auto)
+	{
+		jtables[name] = writeUpgradeTable(stats, count, visit);
+	});
 	j["tables"] = std::move(jtables);
 
 	nlohmann::ordered_json jplayers = nlohmann::ordered_json::array();
@@ -852,10 +1357,30 @@ static nlohmann::ordered_json writeUpgrades()
 		jplayers.push_back(std::move(jp));
 	}
 	j["players"] = std::move(jplayers);
+	if (forSavegame)
+	{
+		j["remainder"] = writeUpgradeRemainder();
+		nlohmann::ordered_json jbase = nlohmann::ordered_json::object();
+		forEachUpgradeTable([&jbase](const char *name, const auto *stats, size_t count, auto visit, auto, auto)
+		{
+			jbase[name] = writeUpgradeBaseTable(stats, count, visit);
+		});
+		j["base"] = std::move(jbase);
+	}
 	return j;
 }
 
-static void readUpgrades(const nlohmann::ordered_json &j, uint32_t version)
+// What a cold load's recompute changed, for adjustObjectsToRecomputedUpgrades once the objects are restored
+struct RecomputedUpgrades
+{
+	bool changed = false;     // the recomputed tables differ from the saved ones
+	bool withoutBase = false; // the savegame has no base values (a change of only base values can't be seen)
+	std::vector<uint32_t> oldStructureHitpoints;  // saved maxima, index * MAX_PLAYERS + player (if changed)
+	std::vector<uint32_t> oldStructureResistance; // saved maxima, index * MAX_PLAYERS + player (if changed)
+};
+
+// recompute: a cold load (see the section comment)
+static RecomputedUpgrades readUpgrades(const nlohmann::ordered_json &j, uint32_t version, bool recompute)
 {
 	if (version != UPGRADES_SECTION_VERSION)
 	{
@@ -863,24 +1388,6 @@ static void readUpgrades(const nlohmann::ordered_json &j, uint32_t version)
 	}
 
 	const nlohmann::ordered_json &jtables = j.at("tables");
-	const auto resetTo = [](auto &stats, unsigned p) { stats.upgrade[p] = stats.base; };
-	readUpgradeTable(jtables.at("Body"), "Body", asBodyStats.data(), asBodyStats.size(), [](auto &u, auto &&f) { visitBodyUpgrade(u, f); }, resetTo);
-	readUpgradeTable(jtables.at("Brain"), "Brain", asBrainStats.data(), asBrainStats.size(), [](auto &u, auto &&f) { visitBrainUpgrade(u, f); }, resetTo);
-	readUpgradeTable(jtables.at("Propulsion"), "Propulsion", asPropulsionStats.data(), asPropulsionStats.size(), [](auto &u, auto &&f) { visitPropulsionUpgrade(u, f); }, resetTo);
-	readUpgradeTable(jtables.at("Sensor"), "Sensor", asSensorStats.data(), asSensorStats.size(), [](auto &u, auto &&f) { visitRangeUpgrade(u, f); }, resetTo);
-	readUpgradeTable(jtables.at("ECM"), "ECM", asECMStats.data(), asECMStats.size(), [](auto &u, auto &&f) { visitRangeUpgrade(u, f); }, resetTo);
-	readUpgradeTable(jtables.at("Repair"), "Repair", asRepairStats.data(), asRepairStats.size(), [](auto &u, auto &&f) { visitRepairUpgrade(u, f); }, resetTo);
-	readUpgradeTable(jtables.at("Weapon"), "Weapon", asWeaponStats.data(), asWeaponStats.size(), [](auto &u, auto &&f) { visitWeaponUpgrade(u, f); }, resetTo);
-	readUpgradeTable(jtables.at("Construct"), "Construct", asConstructStats.data(), asConstructStats.size(), [](auto &u, auto &&f) { visitConstructUpgrade(u, f); }, resetTo);
-	// Structures: the limit is left alone (restored by the limits section)
-	readUpgradeTable(jtables.at("Building"), "Building", asStructureStats, numStructureStats, [](auto &u, auto &&f) { visitStructureUpgrade(u, f); },
-		[](STRUCTURE_STATS &stats, unsigned p)
-		{
-			const unsigned limit = stats.upgrade[p].limit;
-			stats.upgrade[p] = stats.base;
-			stats.upgrade[p].limit = limit;
-		});
-
 	const nlohmann::ordered_json &jplayers = j.at("players");
 	if (!jplayers.is_array() || jplayers.size() != MAX_PLAYERS)
 	{
@@ -888,20 +1395,258 @@ static void readUpgrades(const nlohmann::ordered_json &j, uint32_t version)
 	}
 	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
 	{
-		const nlohmann::ordered_json &jp = jplayers[p];
-		ResearchUpgradeBookkeeping b;
-		b.numBodyClassArmourUpgrades = jp.at("armourUpgrades").get<std::map<std::string, uint32_t>>();
-		b.numBodyClassThermalUpgrades = jp.at("thermalUpgrades").get<std::map<std::string, uint32_t>>();
-		b.numWeaponImpactClassUpgrades = jp.at("weaponImpactUpgrades").get<std::map<std::string, uint32_t>>();
-		b.rawUpgradeChange = jp.at("rawUpgradeChange").get<std::map<std::string, std::map<std::string, int64_t>>>();
-		setResearchUpgradeBookkeeping(p, b);
-		setSelfRepairEnabled(static_cast<UBYTE>(p), jp.at("selfRepair").get<bool>());
+		setSelfRepairEnabled(static_cast<UBYTE>(p), jplayers[p].at("selfRepair").get<bool>());
+	}
+
+	if (!recompute)
+	{
+		forEachUpgradeTable([&jtables](const char *name, auto *stats, size_t count, auto visit, auto assign, auto)
+		{
+			readUpgradeTable(jtables.at(name), name, stats, count, visit, [&assign](auto &stat, unsigned p) { assign(stat, p, stat.base); });
+		});
+		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+		{
+			const nlohmann::ordered_json &jp = jplayers[p];
+			ResearchUpgradeBookkeeping b;
+			b.numBodyClassArmourUpgrades = jp.at("armourUpgrades").get<std::map<std::string, uint32_t>>();
+			b.numBodyClassThermalUpgrades = jp.at("thermalUpgrades").get<std::map<std::string, uint32_t>>();
+			b.numWeaponImpactClassUpgrades = jp.at("weaponImpactUpgrades").get<std::map<std::string, uint32_t>>();
+			b.rawUpgradeChange = jp.at("rawUpgradeChange").get<std::map<std::string, std::map<std::string, int64_t>>>();
+			setResearchUpgradeBookkeeping(p, b);
+		}
+		return RecomputedUpgrades();
+	}
+
+	// Replay the completed research with the data loaded now, from the base values
+	wzapi::UpgradeTables tables = wzapi::UpgradeTables::fromBase();
+	std::vector<ResearchUpgradeBookkeeping> bookkeeping;
+	replayResearchUpgradeTables(tables, bookkeeping);
+
+	// Add what the saving game held beyond that replay
+	const bool hasRemainder = j.contains("remainder");
+	if (hasRemainder)
+	{
+		const nlohmann::ordered_json &rem = j.at("remainder");
+		const nlohmann::ordered_json &remTables = rem.at("tables");
+		if (!remTables.is_object())
+		{
+			throw StateError("upgrades.remainder.tables must be an object");
+		}
+		forEachUpgradeTable([&remTables, &tables](const char *name, const auto *stats, size_t count, auto visit, auto, auto table)
+		{
+			if (remTables.contains(name))
+			{
+				addUpgradeRemainderTable(remTables.at(name), name, stats, count, table(tables), visit);
+			}
+		});
+		for (const nlohmann::ordered_json &entry : rem.at("players"))
+		{
+			const unsigned p = entry.at("player").get<unsigned>();
+			if (p >= MAX_PLAYERS)
+			{
+				throw StateError("upgrades.remainder.players: player out of range");
+			}
+			addBookkeepingRemainder(bookkeeping[p], entry);
+		}
+	}
+
+	// Into the game
+	forEachUpgradeTable([&tables](const char *, auto *stats, size_t count, auto, auto assign, auto table)
+	{
+		const auto &t = table(tables);
+		for (size_t i = 0; i < count; ++i)
+		{
+			for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+			{
+				assign(stats[i], p, t[i * MAX_PLAYERS + p]);
+			}
+		}
+	});
+	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+	{
+		setResearchUpgradeBookkeeping(p, bookkeeping[p]);
+	}
+
+	// The saved tables, only to tell whether the result differs from them (the stats or research data changed)
+	const nlohmann::ordered_json *jbase = j.contains("base") ? &j.at("base") : nullptr;
+	if (jbase != nullptr && !jbase->is_object())
+	{
+		throw StateError("upgrades.base must be an object");
+	}
+	wzapi::UpgradeTables saved = wzapi::UpgradeTables::fromBase();
+	size_t differences = 0;
+	forEachUpgradeTable([&](const char *name, const auto *stats, size_t count, auto visit, auto, auto table)
+	{
+		const nlohmann::ordered_json *arrBase = jbase != nullptr ? &jbase->at(name) : nullptr;
+		readSavedUpgradeTable(jtables.at(name), arrBase, name, stats, count, table(saved), visit);
+		differences += countUpgradeTableDifferences(table(saved), table(tables), visit);
+	});
+	RecomputedUpgrades result;
+	result.withoutBase = jbase == nullptr;
+	if (differences > 0)
+	{
+		debug(LOG_INFO, "Research upgrades recomputed with the current stats and research data: %zu upgrade value(s) differ from this savegame"
+			" (the data changed since it was saved%s)", differences,
+			hasRemainder ? "" : ", or scripts had set upgrades, which this savegame doesn't record");
+		result.changed = true;
+		result.oldStructureHitpoints.reserve(saved.structure.size());
+		result.oldStructureResistance.reserve(saved.structure.size());
+		for (const auto &u : saved.structure)
+		{
+			result.oldStructureHitpoints.push_back(u.hitpoints);
+			result.oldStructureResistance.push_back(u.resistance);
+		}
+	}
+	return result;
+}
+
+// After a cold load whose recomputed upgrades differ from the saved ones,
+// the restored droids and structures have maxima the recomputed tables no longer match.
+// Brings them in line as if the data had always been so:
+// - the new maximum hitpoints, keeping the same fraction of hitpoints (droidRescaleBodyToUpgrades)
+// - the new maximum resistance where it went up (as research does), and no more than it where it went down
+// For a savegame without the base values, only caps structures at their maximum hitpoints and resistance.
+static void adjustObjectsToRecomputedUpgrades(const RecomputedUpgrades &r)
+{
+	unsigned droids = 0;
+	unsigned structures = 0;
+	unsigned resistance = 0;
+	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+	{
+		if (r.changed)
+		{
+			for (auto *list : {&gameWorld.objects.droids[p], &mission.gameWorld.objects.droids[p], &apsLimboDroids[p]})
+			{
+				for (DROID *psDroid : *list)
+				{
+					droids += droidRescaleBodyToUpgrades(psDroid);
+				}
+			}
+		}
+		for (auto *list : {&gameWorld.objects.structures[p], &mission.gameWorld.objects.structures[p]})
+		{
+			for (STRUCTURE *psStruct : *list)
+			{
+				const size_t k = static_cast<size_t>(psStruct->pStructureType - asStructureStats) * MAX_PLAYERS + psStruct->player;
+				const uint32_t newMax = psStruct->structureBody();
+				const uint32_t oldMax = r.changed ? r.oldStructureHitpoints[k] : newMax;
+				uint32_t body = psStruct->body;
+				if (oldMax != newMax && oldMax > 0)
+				{
+					body = static_cast<uint32_t>(std::clamp<uint64_t>(static_cast<uint64_t>(body) * newMax / oldMax, body > 0 ? 1 : 0, newMax));
+				}
+				else if (r.withoutBase)
+				{
+					body = std::min(body, newMax);
+				}
+				if (body != psStruct->body)
+				{
+					psStruct->body = body;
+					++structures;
+				}
+				const int newResistance = static_cast<int>(structureResistance(psStruct->pStructureType, psStruct->player));
+				const int oldResistance = r.changed ? static_cast<int>(r.oldStructureResistance[k]) : newResistance;
+				int res = psStruct->resistance;
+				if (newResistance > oldResistance)
+				{
+					res = newResistance;
+				}
+				else if (newResistance < oldResistance || r.withoutBase)
+				{
+					res = std::min(res, newResistance);
+				}
+				if (res != psStruct->resistance)
+				{
+					psStruct->resistance = res;
+					++resistance;
+				}
+			}
+		}
+	}
+	if (droids > 0 || structures > 0 || resistance > 0)
+	{
+		debug(LOG_INFO, "Adjusted existing objects to the recomputed research upgrades: %u droid(s) and %u structure(s) to their new"
+			" maximum hitpoints, %u structure(s) to their new maximum resistance",
+			droids, structures, resistance);
 	}
 }
 
 // MARK: - Section: component / structure-type availability
+// Stored by ID, like the research section (version 1, by position, is still read).
 
-constexpr uint32_t AVAILABILITY_SECTION_VERSION = 1;
+constexpr uint32_t AVAILABILITY_SECTION_VERSION = 2;
+
+// Stat i of component type c
+static const COMPONENT_STATS &compStatsAt(unsigned c, size_t i)
+{
+	switch (c)
+	{
+	case COMP_BODY:       return asBodyStats[i];
+	case COMP_BRAIN:      return asBrainStats[i];
+	case COMP_PROPULSION: return asPropulsionStats[i];
+	case COMP_REPAIRUNIT: return asRepairStats[i];
+	case COMP_ECM:        return asECMStats[i];
+	case COMP_SENSOR:     return asSensorStats[i];
+	case COMP_CONSTRUCT:  return asConstructStats[i];
+	case COMP_WEAPON:     return asWeaponStats[i];
+	default:              throw StateError("unknown component type");
+	}
+}
+
+// An entry per stat: its ID and a per-player array of value(stat, player)
+template<typename Id, typename Value>
+static nlohmann::ordered_json writePerPlayerById(size_t count, Id id, Value value)
+{
+	nlohmann::ordered_json arr = nlohmann::ordered_json::array();
+	for (size_t i = 0; i < count; ++i)
+	{
+		nlohmann::ordered_json jplayers = nlohmann::ordered_json::array();
+		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+		{
+			jplayers.push_back(value(i, p));
+		}
+		nlohmann::ordered_json entry = nlohmann::ordered_json::object();
+		entry["id"] = id(i);
+		entry["players"] = std::move(jplayers);
+		arr.push_back(std::move(entry));
+	}
+	return arr;
+}
+
+// Reads writePerPlayerById entries: assign(stat, player, value) for each stat the data loaded has.
+// Returns the number of entries dropped and of stats not in the savegame.
+template<typename Id, typename Assign>
+static std::pair<size_t, size_t> readPerPlayerById(const nlohmann::ordered_json &arr, const char *section, size_t count, Id id, Assign assign)
+{
+	if (!arr.is_array())
+	{
+		throw StateError(std::string(section) + " must be an array");
+	}
+	std::unordered_map<std::string, size_t> indexById;
+	indexById.reserve(count);
+	for (size_t i = 0; i < count; ++i)
+	{
+		indexById.emplace(id(i), i);
+	}
+	size_t restored = 0;
+	size_t dropped = 0;
+	for (const nlohmann::ordered_json &entry : arr)
+	{
+		const auto found = indexById.find(entry.at("id").get<std::string>());
+		if (found == indexById.end())
+		{
+			++dropped;
+			continue;
+		}
+		++restored;
+		const nlohmann::ordered_json &jplayers = perPlayerArray(entry, "players", section);
+		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+		{
+			assign(found->second, p, jplayers[p]);
+		}
+	}
+	return {dropped, count - restored};
+}
 
 static nlohmann::ordered_json writeAvailability()
 {
@@ -909,96 +1654,102 @@ static nlohmann::ordered_json writeAvailability()
 	j["version"] = AVAILABILITY_SECTION_VERSION;
 
 	nlohmann::ordered_json jcomp = nlohmann::ordered_json::array();
-	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+	for (unsigned c = 0; c < COMP_NUMCOMPONENTS; ++c)
 	{
-		nlohmann::ordered_json jplayer = nlohmann::ordered_json::array();
-		for (unsigned c = 0; c < COMP_NUMCOMPONENTS; ++c)
-		{
-			nlohmann::ordered_json jlist = nlohmann::ordered_json::array();
-			const size_t count = compStatCount(c);
-			for (size_t i = 0; i < count; ++i)
-			{
-				jlist.push_back(apCompLists[p][c][i]);
-			}
-			jplayer.push_back(std::move(jlist));
-		}
-		jcomp.push_back(std::move(jplayer));
+		jcomp.push_back(writePerPlayerById(compStatCount(c), [c](size_t i) { return compStatsAt(c, i).id.toUtf8(); },
+			[c](size_t i, unsigned p) { return apCompLists[p][c][i]; }));
 	}
 	j["comp"] = std::move(jcomp);
-
-	nlohmann::ordered_json jstruct = nlohmann::ordered_json::array();
-	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
-	{
-		nlohmann::ordered_json jlist = nlohmann::ordered_json::array();
-		for (unsigned i = 0; i < numStructureStats; ++i)
-		{
-			jlist.push_back(apStructTypeLists[p][i]);
-		}
-		jstruct.push_back(std::move(jlist));
-	}
-	j["structType"] = std::move(jstruct);
+	j["structType"] = writePerPlayerById(numStructureStats, [](size_t i) { return asStructureStats[i].id.toUtf8(); },
+		[](size_t i, unsigned p) { return apStructTypeLists[p][i]; });
 
 	return j;
 }
 
 static void readAvailability(const nlohmann::ordered_json &j, uint32_t version)
 {
-	if (version != AVAILABILITY_SECTION_VERSION)
+	if (version != 1 && version != AVAILABILITY_SECTION_VERSION)
 	{
 		throw StateError("unsupported availability section version");
 	}
 
-	const nlohmann::ordered_json &jcomp = j.at("comp");
-	if (!jcomp.is_array() || jcomp.size() != MAX_PLAYERS)
+	if (version == 1)
 	{
-		throw StateError("availability.comp must have MAX_PLAYERS entries");
-	}
-	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
-	{
-		const nlohmann::ordered_json &jplayer = jcomp[p];
-		if (!jplayer.is_array() || jplayer.size() != COMP_NUMCOMPONENTS)
+		const nlohmann::ordered_json &jcomp = j.at("comp");
+		if (!jcomp.is_array() || jcomp.size() != MAX_PLAYERS)
 		{
-			throw StateError("availability.comp player entry size mismatch");
+			throw StateError("availability.comp must have MAX_PLAYERS entries");
 		}
-		for (unsigned c = 0; c < COMP_NUMCOMPONENTS; ++c)
+		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
 		{
-			const nlohmann::ordered_json &jlist = jplayer[c];
-			const size_t count = compStatCount(c);
-			if (!jlist.is_array() || jlist.size() != count)
+			const nlohmann::ordered_json &jplayer = jcomp[p];
+			if (!jplayer.is_array() || jplayer.size() != COMP_NUMCOMPONENTS)
 			{
-				throw StateError("availability.comp list size mismatch (different stats/mods?)");
+				throw StateError("availability.comp player entry size mismatch");
 			}
-			for (size_t i = 0; i < count; ++i)
+			for (unsigned c = 0; c < COMP_NUMCOMPONENTS; ++c)
 			{
-				apCompLists[p][c][i] = jlist[i].get<uint8_t>();
+				const nlohmann::ordered_json &jlist = jplayer[c];
+				const size_t count = compStatCount(c);
+				if (!jlist.is_array() || jlist.size() != count)
+				{
+					throw StateError("availability.comp list size mismatch (different stats/mods?)");
+				}
+				for (size_t i = 0; i < count; ++i)
+				{
+					apCompLists[p][c][i] = jlist[i].get<uint8_t>();
+				}
 			}
 		}
+
+		const nlohmann::ordered_json &jstruct = j.at("structType");
+		if (!jstruct.is_array() || jstruct.size() != MAX_PLAYERS)
+		{
+			throw StateError("availability.structType must have MAX_PLAYERS entries");
+		}
+		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+		{
+			const nlohmann::ordered_json &jlist = jstruct[p];
+			if (!jlist.is_array() || jlist.size() != numStructureStats)
+			{
+				throw StateError("availability.structType list size mismatch (different stats/mods?)");
+			}
+			for (unsigned i = 0; i < numStructureStats; ++i)
+			{
+				apStructTypeLists[p][i] = jlist[i].get<uint8_t>();
+			}
+		}
+		return;
 	}
 
-	const nlohmann::ordered_json &jstruct = j.at("structType");
-	if (!jstruct.is_array() || jstruct.size() != MAX_PLAYERS)
+	const nlohmann::ordered_json &jcomp = j.at("comp");
+	if (!jcomp.is_array() || jcomp.size() != COMP_NUMCOMPONENTS)
 	{
-		throw StateError("availability.structType must have MAX_PLAYERS entries");
+		throw StateError("availability.comp must have COMP_NUMCOMPONENTS entries");
 	}
-	for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+	size_t compDropped = 0;
+	size_t compAdded = 0;
+	for (unsigned c = 0; c < COMP_NUMCOMPONENTS; ++c)
 	{
-		const nlohmann::ordered_json &jlist = jstruct[p];
-		if (!jlist.is_array() || jlist.size() != numStructureStats)
-		{
-			throw StateError("availability.structType list size mismatch (different stats/mods?)");
-		}
-		for (unsigned i = 0; i < numStructureStats; ++i)
-		{
-			apStructTypeLists[p][i] = jlist[i].get<uint8_t>();
-		}
+		const auto changed = readPerPlayerById(jcomp[c], "availability.comp", compStatCount(c),
+			[c](size_t i) { return compStatsAt(c, i).id.toUtf8(); },
+			[c](size_t i, unsigned p, const nlohmann::ordered_json &v) { apCompLists[p][c][i] = v.get<uint8_t>(); });
+		compDropped += changed.first;
+		compAdded += changed.second;
 	}
+	logRestoredById("components", compDropped, compAdded);
+	const auto structChanged = readPerPlayerById(j.at("structType"), "availability.structType", numStructureStats,
+		[](size_t i) { return asStructureStats[i].id.toUtf8(); },
+		[](size_t i, unsigned p, const nlohmann::ordered_json &v) { apStructTypeLists[p][i] = v.get<uint8_t>(); });
+	logRestoredById("structures", structChanged.first, structChanged.second);
 }
 
 // MARK: - Section: limits
 // Authoritative caps only. Per-structure curCount is derivable from the object lists and
 // is rebuilt in a later phase, so it is not serialized here.
+// The structure limits are stored by ID, like the research section (version 1, by position, is still read).
 
-constexpr uint32_t LIMITS_SECTION_VERSION = 1;
+constexpr uint32_t LIMITS_SECTION_VERSION = 2;
 
 static nlohmann::ordered_json writeLimits()
 {
@@ -1019,24 +1770,15 @@ static nlohmann::ordered_json writeLimits()
 	j["maxConstructors"] = std::move(jconstr);
 
 	// Per-structure-type, per-player build limit (the live, possibly-upgraded value).
-	nlohmann::ordered_json jstructLimits = nlohmann::ordered_json::array();
-	for (unsigned i = 0; i < numStructureStats; ++i)
-	{
-		nlohmann::ordered_json row = nlohmann::ordered_json::array();
-		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
-		{
-			row.push_back(asStructureStats[i].upgrade[p].limit);
-		}
-		jstructLimits.push_back(std::move(row));
-	}
-	j["structLimits"] = std::move(jstructLimits);
+	j["structLimits"] = writePerPlayerById(numStructureStats, [](size_t i) { return asStructureStats[i].id.toUtf8(); },
+		[](size_t i, unsigned p) { return asStructureStats[i].upgrade[p].limit; });
 
 	return j;
 }
 
 static void readLimits(const nlohmann::ordered_json &j, uint32_t version)
 {
-	if (version != LIMITS_SECTION_VERSION)
+	if (version != 1 && version != LIMITS_SECTION_VERSION)
 	{
 		throw StateError("unsupported limits section version");
 	}
@@ -1058,22 +1800,30 @@ static void readLimits(const nlohmann::ordered_json &j, uint32_t version)
 	readPerPlayer("maxConstructors", setMaxConstructors);
 
 	const nlohmann::ordered_json &jstructLimits = j.at("structLimits");
-	if (!jstructLimits.is_array() || jstructLimits.size() != numStructureStats)
+	if (version == 1)
 	{
-		throw StateError("limits.structLimits size mismatch (different stats/mods?)");
-	}
-	for (unsigned i = 0; i < numStructureStats; ++i)
-	{
-		const nlohmann::ordered_json &row = jstructLimits[i];
-		if (!row.is_array() || row.size() != MAX_PLAYERS)
+		if (!jstructLimits.is_array() || jstructLimits.size() != numStructureStats)
 		{
-			throw StateError("limits.structLimits row size mismatch");
+			throw StateError("limits.structLimits size mismatch (different stats/mods?)");
 		}
-		for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+		for (unsigned i = 0; i < numStructureStats; ++i)
 		{
-			asStructureStats[i].upgrade[p].limit = row[p].get<uint32_t>();
+			const nlohmann::ordered_json &row = jstructLimits[i];
+			if (!row.is_array() || row.size() != MAX_PLAYERS)
+			{
+				throw StateError("limits.structLimits row size mismatch");
+			}
+			for (unsigned p = 0; p < MAX_PLAYERS; ++p)
+			{
+				asStructureStats[i].upgrade[p].limit = row[p].get<uint32_t>();
+			}
 		}
+		return;
 	}
+	// (the availability section logs structures added or removed)
+	readPerPlayerById(jstructLimits, "limits.structLimits", numStructureStats,
+		[](size_t i) { return asStructureStats[i].id.toUtf8(); },
+		[](size_t i, unsigned p, const nlohmann::ordered_json &v) { asStructureStats[i].upgrade[p].limit = v.get<uint32_t>(); });
 }
 
 // MARK: - Section: droid templates
@@ -1572,6 +2322,10 @@ static nlohmann::ordered_json writeFeature(const FEATURE *psFeature)
 {
 	nlohmann::ordered_json j = writeBaseObjectCommon(psFeature);
 	j["statId"] = psFeature->psStats->id.toUtf8();
+	// What the sync log last recorded for the feature (see featureUpdate).
+	j["syncLogged"] = psFeature->syncLogged;
+	j["syncLoggedBody"] = psFeature->syncLoggedBody;
+	j["syncLoggedPos"] = writeVector3i(psFeature->syncLoggedPos);
 	return j;
 }
 
@@ -1605,7 +2359,22 @@ static FEATURE *readFeature(GameWorld &world, const nlohmann::ordered_json &j, s
 		throw StateError("failed to reconstruct feature id " + std::to_string(id));
 	}
 	readBaseObjectCommon(j, psFeature);
-	// pos.z (foundation depth) is derived from the map by buildFeature - x/y are authoritative.
+	// The sync log's record of the feature (see featureUpdate). pos was restored exactly above, z included, so
+	// the saved logged position compares equal to it on the first update after the load, as it did before the save.
+	if (j.contains("syncLogged"))
+	{
+		psFeature->syncLogged = j.at("syncLogged").get<bool>();
+		psFeature->syncLoggedBody = j.at("syncLoggedBody").get<uint32_t>();
+		psFeature->syncLoggedPos = readVector3i(j.at("syncLoggedPos"));
+	}
+	else
+	{
+		// A document from before the logged state was saved: treat the feature as logged as it is now. (A classic save
+		// has no record either, and the feature's constructor makes it log once on its first update, like a new game.)
+		psFeature->syncLogged = true;
+		psFeature->syncLoggedBody = psFeature->body;
+		psFeature->syncLoggedPos = psFeature->pos;
+	}
 	return psFeature;
 }
 
@@ -1625,7 +2394,7 @@ static nlohmann::ordered_json writeAssemblyPoint(const FLAG_POSITION *psFlag)
 	return j;
 }
 
-static nlohmann::ordered_json writeStructure(const STRUCTURE *psStruct)
+static nlohmann::ordered_json writeStructure(const STRUCTURE *psStruct, const WorldMapState *mapState)
 {
 	nlohmann::ordered_json j = writeBaseObjectCommon(psStruct);
 	j["statId"] = psStruct->pStructureType->id.toUtf8();
@@ -1728,6 +2497,7 @@ static nlohmann::ordered_json writeStructure(const STRUCTURE *psStruct)
 		jra["timeStarted"] = ra->timeStarted;
 		jra["timeLastUpdated"] = ra->timeLastUpdated;
 		jra["target"] = writeObjRef(ra->psObj); // resolved in pass 2
+		jra["blocking"] = mapState != nullptr && structureRearmPadBlocking(psStruct, *mapState);
 		j["rearm"] = std::move(jra);
 	}
 	else if (type == REF_WALL || type == REF_GATE)
@@ -1854,20 +2624,16 @@ static STRUCTURE *readStructurePass1(GameWorld &world, const nlohmann::ordered_j
 			}
 			else
 			{
-				throw StateError("unknown research target: " + resId.toStdString());
+				debug(LOG_INFO, "Research topic %s no longer exists, so the research facility researching it goes idle", resId.toUtf8().c_str());
 			}
 		}
 		if (jr.contains("bestTopic"))
 		{
 			const WzString bestId = WzString::fromUtf8(jr.at("bestTopic").get<std::string>());
 			const int bestIdx = findResearchIndexById(bestId);
-			if (bestIdx >= 0)
+			if (bestIdx >= 0) // unless the topic no longer exists
 			{
 				r->psBestTopic = &asResearch[bestIdx];
-			}
-			else
-			{
-				throw StateError("unknown research bestTopic: " + bestId.toStdString());
 			}
 		}
 	}
@@ -1970,6 +2736,11 @@ static STRUCTURE *readStructurePass1(GameWorld &world, const nlohmann::ordered_j
 	psStruct->state = static_cast<STRUCT_ANIM_STATES>(j.at("gateState").get<int>());
 	psStruct->lastStateTime = j.at("lastStateTime").get<uint32_t>();
 	structureApplyGateStateBlocking(psStruct, world.map);
+	// A rearm pad is placed not blocking. Set its tiles blocking if they were saved so.
+	if (type == REF_REARM_PAD && j.at("rearm").value("blocking", false))
+	{
+		structureApplyRearmPadBlocking(psStruct, world.map);
+	}
 	// body is the absolute value already restored by readBaseObjectCommon
 	return psStruct;
 }
@@ -2806,9 +3577,9 @@ static void readDroidPass1(GameWorld &world, const nlohmann::ordered_json &j, st
 			}
 		}
 	}
-	else if (!(d->isTransporter() || d->droidType == DROID_COMMAND))
+	else if (d->psGroup != nullptr)
 	{
-		d->psGroup = nullptr;
+		d->psGroup->remove(d);
 	}
 
 	// Movement state:
@@ -3056,6 +3827,10 @@ static void readDroidListPass1(GameWorld &constructWorld, PerPlayerDroidLists &t
 		else
 		{
 			addDroid(d, targetList);
+			if (aigroup < 0 && d->psGroup != nullptr)
+			{
+				d->psGroup->remove(d);
+			}
 		}
 	}
 	// Re-establish command-group membership in the saved psList order (deferred out of pass 1). Members
@@ -3166,6 +3941,8 @@ static void readMapDynamic(GameWorld &world, const nlohmann::ordered_json &j)
 		world.map.tiles[i].tileInfoBits &= ~BITS_ON_FIRE;
 		world.map.tiles[i].fireEndTime = 0;
 	}
+	world.map.burningTiles.clear();
+	world.map.burningTilesValid = false;  // mapUpdate() rebuilds the list
 	for (const nlohmann::ordered_json &f : j.at("fire"))
 	{
 		const size_t i = f.at("i").get<uint32_t>();
@@ -3366,7 +4143,7 @@ static nlohmann::ordered_json writeWorldObjects(const GameWorld &world, bool onM
 	{
 		for (const STRUCTURE *psStruct : world.objects.structures[p])
 		{
-			jstructures.push_back(writeStructure(psStruct));
+			jstructures.push_back(writeStructure(psStruct, &world.map));
 		}
 	}
 	j["structures"] = std::move(jstructures);
@@ -3551,7 +4328,7 @@ static nlohmann::ordered_json writeDying()
 		switch (psObj->type)
 		{
 		case OBJ_DROID:     jo = writeDroid(static_cast<const DROID *>(psObj), false); break;
-		case OBJ_STRUCTURE: jo = writeStructure(static_cast<const STRUCTURE *>(psObj)); break;
+		case OBJ_STRUCTURE: jo = writeStructure(static_cast<const STRUCTURE *>(psObj), nullptr); break;  // a dead pad blocks nothing
 		case OBJ_FEATURE:   jo = writeFeature(static_cast<const FEATURE *>(psObj)); break;
 		default:
 			ASSERT(false, "Unexpected object type %d on the destroyed list", static_cast<int>(psObj->type));
@@ -4210,6 +4987,8 @@ static void readMapTerrain(WorldMapState &map, const nlohmann::ordered_json &j, 
 		map.width = w;
 		map.height = h;
 	}
+	map.burningTiles.clear();
+	map.burningTilesValid = false;  // mapUpdate() rebuilds the list
 	for (size_t i = 0; i < n; ++i)
 	{
 		const uint16_t texture = readU16le(&tex[i * 2]);
@@ -4622,7 +5401,7 @@ static void readScores(const nlohmann::ordered_json &j, uint32_t version, Script
 			s.recentPowerWon = o.value("recentPowerWon", static_cast<uint64_t>(0));
 			s.recentResearchPotential = o.value("recentResearchPotential", static_cast<uint64_t>(0));
 			s.recentResearchPerformance = o.value("recentResearchPerformance", static_cast<uint64_t>(0));
-			setMultiStats(p, std::move(s), true); // bLocal = true: no network send
+			setMultiStats(p, std::move(s));
 		}
 	}
 }
@@ -5358,7 +6137,7 @@ void applyGameStatePresentation(const nlohmann::ordered_json &gameStateDoc)
 
 // MARK: - Top-level document
 
-nlohmann::ordered_json gameStateToJson(ScriptScope scriptScope)
+nlohmann::ordered_json gameStateToJson(ScriptScope scriptScope, bool forSavegame)
 {
 	nlohmann::ordered_json j = nlohmann::ordered_json::object();
 	// An ordered_json object copies (not moves) every section built so far each time it grows.
@@ -5373,7 +6152,7 @@ nlohmann::ordered_json gameStateToJson(ScriptScope scriptScope)
 	j["diplomacy"] = writeDiplomacy();
 	j["power"] = writePower();
 	j["research"] = writeResearch();
-	j["upgrades"] = writeUpgrades();
+	j["upgrades"] = writeUpgrades(forSavegame);
 	j["combatModifiers"] = writeCombatModifiers();
 	j["simMisc"] = writeSimMisc();
 	j["campaign"] = writeCampaign();
@@ -5393,6 +6172,7 @@ nlohmann::ordered_json gameStateToJson(ScriptScope scriptScope)
 	j["spotters"] = writeSpotters();
 	j["commandDesignators"] = writeCommandDesignators();
 	j["messages"] = writeMessages();
+	j["objectives"] = objectivesWrite();
 	j["presentation"] = writePresentation();
 	j["scriptPlayerData"] = writeScriptPlayerData();
 	j["scripting"] = writeScripting(scriptScope);
@@ -5637,6 +6417,11 @@ void checkGameStateDocument(const nlohmann::ordered_json &j)
 			}
 			checkSectionVersion(j.at(section.first), section.first, section.second);
 		}
+		// (Optional: documents from before objectives existed have none)
+		if (j.contains("objectives"))
+		{
+			checkSectionVersion(j.at("objectives"), "objectives", OBJECTIVES_SECTION_VERSION);
+		}
 
 		DocumentIndex index;
 		checkWorld(j.at("world"), checkMapTerrain(j.at("mapTerrain")), index, "world");
@@ -5730,8 +6515,9 @@ void setGameStateRestoreFaultStage(const std::string &stage)
 	g_restoreFaultStage = stage;
 }
 
-void gameStateFromJson(const nlohmann::ordered_json &j, ScriptScope scriptScope, bool deferMessages, bool inProcess)
+void gameStateFromJson(const nlohmann::ordered_json &j, RestoreKind kind, ScriptScope scriptScope, bool deferMessages)
 {
+	const bool inProcess = kind == RestoreKind::InProcess;
 	g_restoreStage = nullptr;
 	if (!j.is_object())
 	{
@@ -5770,6 +6556,10 @@ void gameStateFromJson(const nlohmann::ordered_json &j, ScriptScope scriptScope,
 	g_unresolvedObjRefs = 0;
 	g_mistypedObjRefs = 0;
 	g_formationRepairs = 0;
+
+	// Let the path workers finish before the map is replaced.
+	// A running search reads the live map's size and corridors.
+	fpathActiveBackend().waitForIdle();
 
 	// Drop the pathfinding caches. The current tick's blocking maps are only discarded when a request comes
 	// at a different gameTime, so after an in-process restore to an earlier moment,
@@ -5851,11 +6641,16 @@ void gameStateFromJson(const nlohmann::ordered_json &j, ScriptScope scriptScope,
 		readResearch(sec, sec.value("version", 0u), /*replayUpgrades=*/!j.contains("upgrades"));
 	}
 	// Before the limits section, which sets the structure limits kept in the same upgrade tables
+	RecomputedUpgrades recomputedUpgrades;
 	if (j.contains("upgrades"))
 	{
 		debug(LOG_GAMESTATE_SERIAL, "restoring section: upgrades");
 		const nlohmann::ordered_json &sec = j.at("upgrades");
-		readUpgrades(sec, sec.value("version", 0u));
+		// A cold load recomputes the upgrades with the data loaded now.
+		// NOTE: A restore of a document from another machine, if one is ever added (ScriptScope::LocalPlayerOnly),
+		// must apply the saved tables like an in-process one (a RestoreKind of its own),
+		// or the machines may disagree about upgrades set by scripts.
+		recomputedUpgrades = readUpgrades(sec, sec.value("version", 0u), /*recompute=*/!inProcess);
 	}
 	// Per-player experience-gain multiplier. Reset to 100 at level init, so restore it here (after that
 	// reset, before/independent of object building - it only affects runtime combat XP, not construction).
@@ -6005,6 +6800,12 @@ void gameStateFromJson(const nlohmann::ordered_json &j, ScriptScope scriptScope,
 	// formation's members re-attached, fail-soft on violations, and drop the attach stash.
 	debug(LOG_GAMESTATE_SERIAL, "post-pass: finalizeRestoredFormations");
 	finalizeRestoredFormations();
+	// Adjust the restored objects to the recomputed upgrades (before the coverage below)
+	if (recomputedUpgrades.changed || recomputedUpgrades.withoutBase)
+	{
+		debug(LOG_GAMESTATE_SERIAL, "post-pass: adjustObjectsToRecomputedUpgrades");
+		adjustObjectsToRecomputedUpgrades(recomputedUpgrades);
+	}
 	// Undo the foundation-flattening the object build path applied to the main-world terrain
 	// (see restampTerrainHeights). Done after all world/mission object restoration so no later
 	// structure build can re-perturb the authoritative saved terrain.
@@ -6077,6 +6878,21 @@ void gameStateFromJson(const nlohmann::ordered_json &j, ScriptScope scriptScope,
 		debug(LOG_GAMESTATE_SERIAL, "restoring section: messages");
 		const nlohmann::ordered_json &sec = j.at("messages");
 		readMessages(sec, sec.value("version", 0u));
+	}
+	// The scripts' objectives (none in documents from before they existed)
+	debug(LOG_GAMESTATE_SERIAL, "restoring section: objectives");
+	if (j.contains("objectives"))
+	{
+		const nlohmann::ordered_json &sec = j.at("objectives");
+		if (sec.value("version", 0u) != OBJECTIVES_SECTION_VERSION)
+		{
+			throw StateError("unsupported objectives section version");
+		}
+		objectivesRead(sec);
+	}
+	else
+	{
+		objectivesRead(nlohmann::ordered_json::object());
 	}
 	// Renderer-only environment (sun/lighting/fog/weather). No object or terrain dependency, restored
 	// after the level-data load has already re-applied tileset defaults, so this overrides them.
@@ -6207,7 +7023,7 @@ nlohmann::ordered_json parseJsonBounded(const char *begin, const char *end)
 	return parseOrderedJson(begin, end);
 }
 
-void deserializeGameState(const std::string &jsonText, ScriptScope scriptScope, bool inProcess)
+void deserializeGameState(const std::string &jsonText, RestoreKind kind, ScriptScope scriptScope)
 {
 	g_restoreStage = nullptr;
 	nlohmann::ordered_json j;
@@ -6222,7 +7038,7 @@ void deserializeGameState(const std::string &jsonText, ScriptScope scriptScope, 
 
 	try
 	{
-		gameStateFromJson(j, scriptScope, false, inProcess);
+		gameStateFromJson(j, kind, scriptScope, false);
 	}
 	catch (const StateError &)
 	{
@@ -6284,8 +7100,9 @@ bool runGameStateRoundTripTest()
 	std::string buf1, buf2;
 	try
 	{
-		buf1 = serializeGameState();
-		deserializeGameState(buf1);
+		// The savegame form, as this is a cold load (which needs the remainder only savegames hold)
+		buf1 = gameStateToJson(ScriptScope::AllInstances, /*forSavegame=*/true).dump();
+		deserializeGameState(buf1, RestoreKind::ColdLoad);
 		// Mirror ALL of what the real restore paths do after reconstruction (cold-load in init.cpp, etc):
 		// discard the syncDebug accumulated while REBUILDING the world, re-seed the accumulator with the
 		// CRC captured at save time (stashed by readDeterminismCore's setResumeSyncDebugCrc), and floor
@@ -6296,7 +7113,7 @@ bool runGameStateRoundTripTest()
 		resetSyncDebug();
 		applyResumeSyncDebugCrc();
 		setSyncCheckFloorTime(gameTime);
-		buf2 = serializeGameState();
+		buf2 = gameStateToJson(ScriptScope::AllInstances, /*forSavegame=*/true).dump();
 	}
 	catch (const std::exception &e)
 	{
@@ -6433,7 +7250,7 @@ bool runGameStateSelfTest()
 
 	try
 	{
-		deserializeGameState(buf1);
+		deserializeGameState(buf1, RestoreKind::ColdLoad);
 	}
 	catch (const StateError &e)
 	{
@@ -6495,7 +7312,7 @@ bool runGameStateSelfTest()
 	// ...and a deserialize -> serialize round-trip must reproduce the snapshot byte-for-byte.
 	try
 	{
-		deserializeGameState(buf1);
+		deserializeGameState(buf1, RestoreKind::ColdLoad);
 	}
 	catch (const StateError &e)
 	{
@@ -6622,6 +7439,89 @@ bool runGameStateSelfTest()
 		}
 		currentMapTileset = savedTileset;
 		std::copy(std::begin(savedTtypes), std::end(savedTtypes), terrainTypes);
+	}
+
+	// --- Assert: how the upgrades are restored.
+	// In-process: the saved tables and bookkeeping.
+	// Cold load: the replay of the completed research, plus the remainder that disk saves (forSavegame) hold.
+	// No stats or research are loaded here, so the tables are empty and the replay gives nothing.
+	// The research bookkeeping shows which way it went: the saved one, the remainder (all of it here), or none.
+	// Self-repair is restored either way.
+	{
+		ResearchUpgradeBookkeeping refBook;
+		refBook.numWeaponImpactClassUpgrades["CANNON"] = 3;
+		refBook.numBodyClassArmourUpgrades["Light"] = 2;
+		refBook.rawUpgradeChange["Cannon1Mk1"]["damage"] = 2500;
+		setResearchUpgradeBookkeeping(0, refBook);
+		setSelfRepairEnabled(0, true);
+		const std::string before = serializeGameState();
+		const std::string diskText = gameStateToJson(ScriptScope::AllInstances, /*forSavegame=*/true).dump();
+		check(serializeGameState() == before, "upgrades: writing a savegame (its remainder) changed the game");
+		const nlohmann::ordered_json diskDoc = nlohmann::ordered_json::parse(diskText);
+		const nlohmann::ordered_json snapshotDoc = nlohmann::ordered_json::parse(before);
+		check(diskDoc.at("upgrades").contains("remainder") && diskDoc.at("upgrades").contains("base"), "upgrades: a savegame must have the remainder and the base values");
+		check(!snapshotDoc.at("upgrades").contains("remainder") && !snapshotDoc.at("upgrades").contains("base"), "upgrades: a snapshot must not have the remainder or the base values");
+
+		const auto bookkeepingIs = [](const ResearchUpgradeBookkeeping &expected)
+		{
+			const ResearchUpgradeBookkeeping b = getResearchUpgradeBookkeeping(0);
+			return b.numWeaponImpactClassUpgrades == expected.numWeaponImpactClassUpgrades
+				&& b.numBodyClassArmourUpgrades == expected.numBodyClassArmourUpgrades
+				&& b.numBodyClassThermalUpgrades == expected.numBodyClassThermalUpgrades
+				&& b.rawUpgradeChange == expected.rawUpgradeChange;
+		};
+		// Loads over a perturbed state, returning false if it threw
+		const auto load = [&check](const std::string &text, RestoreKind kind, const char *what)
+		{
+			setSelfRepairEnabled(0, false);
+			ResearchUpgradeBookkeeping other;
+			other.numBodyClassThermalUpgrades["Heavy"] = 9;
+			setResearchUpgradeBookkeeping(0, other);
+			try
+			{
+				deserializeGameState(text, kind);
+				return true;
+			}
+			catch (const StateError &e)
+			{
+				check(false, (std::string(what) + ": " + e.what()).c_str());
+				return false;
+			}
+		};
+		if (load(before, RestoreKind::InProcess, "upgrades: in-process restore"))
+		{
+			check(selfRepairEnabled(0), "upgrades: in-process restore: self-repair not restored");
+			check(bookkeepingIs(refBook), "upgrades: in-process restore: the saved bookkeeping was not restored");
+		}
+		if (load(diskText, RestoreKind::ColdLoad, "upgrades: cold load of a savegame"))
+		{
+			check(selfRepairEnabled(0), "upgrades: cold load of a savegame: self-repair not restored");
+			check(bookkeepingIs(refBook), "upgrades: cold load of a savegame: replay + remainder is not the saved bookkeeping");
+		}
+		if (load(before, RestoreKind::ColdLoad, "upgrades: cold load without a remainder"))
+		{
+			check(selfRepairEnabled(0), "upgrades: cold load without a remainder: self-repair not restored");
+			check(bookkeepingIs(ResearchUpgradeBookkeeping{}), "upgrades: cold load without a remainder: the bookkeeping is not the replay's");
+		}
+
+		const auto rejected = [](const std::string &text)
+		{
+			try
+			{
+				deserializeGameState(text, RestoreKind::ColdLoad);
+			}
+			catch (const StateError &)
+			{
+				return true;
+			}
+			return false;
+		};
+		nlohmann::ordered_json d = diskDoc;
+		d["upgrades"]["version"] = UPGRADES_SECTION_VERSION + 1;
+		check(rejected(d.dump()), "upgrades: a newer section version must be rejected");
+
+		setResearchUpgradeBookkeeping(0, ResearchUpgradeBookkeeping{});
+		setSelfRepairEnabled(0, false);
 	}
 
 	if (ok)

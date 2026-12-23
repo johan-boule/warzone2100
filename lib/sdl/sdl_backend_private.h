@@ -57,6 +57,8 @@ struct INPUT_STATE
 // Positions are in logical screen coordinates - i.e. those returned from mouseX()/mouseY()
 void inputSetKey(KEY_CODE code, bool pressed);
 void inputSetMouseButton(MOUSE_KEY_CODE mouseKeyCode, bool pressed, Vector2i logicalPos);
+// Ends a held button without a release (ex. when the touch holding it is cancelled)
+void inputCancelMouseButton(MOUSE_KEY_CODE mouseKeyCode);
 void inputSetMousePos(int logicalX, int logicalY);
 void inputAddMouseWheelScroll(Vector2i delta);
 
@@ -68,6 +70,15 @@ bool wzSDLOneTimeInitSubsystem(uint32_t subsystem_flag);
 
 // Moves the system mouse pointer to the given logical screen coordinates
 void wzWarpMouseToLogicalPos(int logicalX, int logicalY);
+
+void inputNoteTouchPointerInput();
+void inputNotePenPointerInput();
+void inputNotePenEraserTouch();
+// Converts window coordinates to logical screen coordinates
+Vector2i inputLogicalPosFromWindow(float x, float y);
+
+// Simulates one finger going down (0), moving (1) or up (2) at the given logical screen coordinates, for tests
+void wzSimulateTouch(int phase, int logicalX, int logicalY);
 
 class VideoInitProgress
 {

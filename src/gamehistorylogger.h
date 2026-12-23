@@ -67,14 +67,18 @@ public:
 
 	struct FixedPlayerAttributes
 	{
-		std::string name;
+		std::string name;           ///< without the host's tag for a duplicate name
+		uint8_t nameTag = 0;        ///< the host's tag for a duplicate name (0: none)
 		int32_t position;
 		int32_t team;
 		int32_t colour;
 		FactionID faction;
 		std::string publicKey;
+		std::string oldPublicKey;   ///< the old ID, or empty
 		bool slotWasOccupied = false;	///< whether the slot was filled (by a human player or an AI) at game start - false for open / closed slots
 		optional<AIPlayerAttributes> aiPlayerAttr = nullopt;
+
+		std::string shownName() const;  ///< the name with the host's tag, ex. "Name #2"
 	};
 
 	struct GameFrame
@@ -100,6 +104,7 @@ public:
 			uint64_t recentPowerWon = 0;
 			uint64_t recentResearchPotential = 0;
 			uint64_t recentResearchPerformance = 0;
+			uint64_t armyValue = 0; // the power cost of its units
 			std::string usertype; // from end_conditions.js
 			optional<uint32_t> playerLeftGameTime = nullopt;
 		};

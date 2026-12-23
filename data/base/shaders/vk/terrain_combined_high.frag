@@ -7,6 +7,7 @@ layout (constant_id = 1) const uint WZ_SHADOW_MODE = 1;
 layout (constant_id = 2) const uint WZ_SHADOW_FILTER_SIZE = 5;
 layout (constant_id = 3) const uint WZ_SHADOW_CASCADES_COUNT = 3;
 layout (constant_id = 4) const uint WZ_POINT_LIGHT_ENABLED = 0;
+layout (constant_id = 5) const uint WZ_CONTACT_SHADOWS = 0;
 
 layout(set = 2, binding = 0) uniform sampler2D lightmap_tex;
 
@@ -24,9 +25,11 @@ layout(set = 2, binding = 8) uniform sampler2DArray decalHeight;
 
 // depth map
 layout(set = 2, binding = 9) uniform sampler2DArrayShadow shadowMap;
+layout(set = 2, binding = 10) uniform sampler2D contactShadowTex;
 
 layout(location = 0) in FragData frag;
-layout(location = 10) flat in FragFlatData fragf;
+layout(location = 10) flat in int fragf_tileNo;
+layout(location = 11) flat in uvec4 fragf_grounds;
 layout(location = 12) in mat3 ModelTangentMatrix;
 
 layout(location = 0) out vec4 FragColor;
@@ -36,7 +39,7 @@ layout(location = 0) out vec4 FragColor;
 #include "pointlights.glsl"
 
 vec3 getGroundUv(int i) {
-	uint groundNo = fragf.grounds[i];
+	uint groundNo = fragf_grounds[i];
 	return vec3(frag.uvGround * groundScale[groundNo/4u][groundNo%4u], groundNo);
 }
 
@@ -147,8 +150,8 @@ vec4 main_bumpMapping() {
 	getGroundBM(2, bump);
 	getGroundBM(3, bump);
 
-	if (fragf.tileNo >= 0) {
-		vec3 uv = vec3(frag.uvDecal, fragf.tileNo);
+	if (fragf_tileNo >= 0) {
+		vec3 uv = vec3(frag.uvDecal, fragf_tileNo);
 		vec4 decalColor = texture(decalTex, uv, WZ_MIP_LOAD_BIAS);
 		if (linearLighting != 0)
 		{

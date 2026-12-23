@@ -43,6 +43,7 @@
 #include "lib/ivis_opengl/piestate.h"
 #include "lib/ivis_opengl/piepalette.h"
 #include "lib/ivis_opengl/textdraw.h"
+#include "lib/ivis_opengl/vectorimage.h"
 #include "lib/netplay/netplay.h"
 #include "lib/sound/audio.h"
 #include "lib/sound/audio_id.h"
@@ -166,11 +167,8 @@ void gameScreenSizeDidChange(unsigned int oldWidth, unsigned int oldHeight, unsi
 		}
 	}
 	intScreenSizeDidChange(oldWidth, oldHeight, newWidth, newHeight);
-	loadSaveScreenSizeDidChange(oldWidth, oldHeight, newWidth, newHeight);
-	challengesScreenSizeDidChange(oldWidth, oldHeight, newWidth, newHeight);
 	multiMenuScreenSizeDidChange(oldWidth, oldHeight, newWidth, newHeight);
 	display3dScreenSizeDidChange(oldWidth, oldHeight, newWidth, newHeight);
-	consoleScreenDidChangeSize(oldWidth, oldHeight, newWidth, newHeight);
 	frontendScreenSizeDidChange(oldWidth, oldHeight, newWidth, newHeight);
 	widgOverlaysScreenSizeDidChange(oldWidth, oldHeight, newWidth, newHeight); // must be last!
 }
@@ -182,6 +180,7 @@ void gameDisplayScaleFactorDidChange(float newDisplayScaleFactor)
 	unsigned int horizGameToRendererScaleFactor = 0, vertGameToRendererScaleFactor = 0;
 	wzGetGameToRendererScaleFactorInt(&horizGameToRendererScaleFactor, &vertGameToRendererScaleFactor);
 	iV_TextUpdateScaleFactor(horizGameToRendererScaleFactor, vertGameToRendererScaleFactor);
+	iV_VectorImagesUpdateScaleFactor(horizGameToRendererScaleFactor, vertGameToRendererScaleFactor);
 }
 
 static unsigned int currentGameVersion = 410;
@@ -2090,6 +2089,8 @@ static void serializeSaveGameData_json(nlohmann::json &o, nlohmann::json &savein
 	saveinfo["latestTagArray"] = nlohmann::json::array({tag.version[0], tag.version[1], tag.version[2]});
 	const auto epoch  = std::chrono::system_clock::now().time_since_epoch();
 	saveinfo["epoch"] = std::chrono::duration_cast<std::chrono::seconds>(epoch).count();
+	// Lets a save list tell challenge saves apart without opening them (absent in older saves: false)
+	saveinfo["challenge"] = challengeActive;
 	if (saveinfo.contains(saveName))
 	{
 		saveinfo.erase(saveName);
@@ -2953,8 +2954,7 @@ LoadingTask<> loadGame(ResourceLoadingController& controller, const GameLoadDeta
 			if (bMultiPlayer)
 			{
 				loadMultiStats(sPlayer, &playerStats);				// stats stuff
-				setMultiStats(selectedPlayer, playerStats, false);
-				setMultiStats(selectedPlayer, playerStats, true);
+				setMultiStats(selectedPlayer, playerStats);
 			}
 		}
 	}
@@ -4761,8 +4761,7 @@ LoadingTask<> gameLoadV(ResourceLoadingController& controller, PHYSFS_file *file
 			if (bMultiPlayer)
 			{
 				loadMultiStats(sPlayer, &playerStats);				// stats stuff
-				setMultiStats(selectedPlayer, playerStats, false);
-				setMultiStats(selectedPlayer, playerStats, true);
+				setMultiStats(selectedPlayer, playerStats);
 			}
 		}
 	}
@@ -4880,6 +4879,7 @@ static bool loadMainFile(const std::string &fileName)
 	}
 	// default to the legacy A* planner for saves written before this setting existed
 	game.pathfindingBackend = save.value("pathfindingBackend", 0).toUInt();
+	game.unitLimitSetting = clampUnitLimitSetting(save.value("unitLimitSetting", UNIT_LIMIT_DEFAULT).toUInt());
 	if (save.contains("multiplayer"))
 	{
 		bMultiPlayer = save.value("multiplayer").toBool();
@@ -5074,7 +5074,6 @@ static bool writeMainFile(const std::string &fileName, SDWORD saveType)
 		save.setValue("team", NetPlay.players[i].team);
 		save.setValue("ai", NetPlay.players[i].ai);
 		save.setValue("autoGame", NetPlay.players[i].autoGame);
-		save.setValue("ip", NetPlay.players[i].IPtextAddress);
 		save.setValue("name", getPlayerName(i));
 		save.setValue("nameAI", getAIName(i));
 		save.setValue("recentScore", getMultiPlayRecentScore(i));
@@ -5144,6 +5143,7 @@ static bool writeMainFile(const std::string &fileName, SDWORD saveType)
 	save.setValue("playerReconnectWaitSeconds", game.playerReconnectWaitSeconds);
 	save.setValue("blindMode", game.blindMode);
 	save.setValue("pathfindingBackend", game.pathfindingBackend);
+	save.setValue("unitLimitSetting", game.unitLimitSetting);
 	save.setValue("tweakOptions", getCamTweakOptions());
 
 	save.beginArray("scriptSetPlayerDataStrings");

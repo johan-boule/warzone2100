@@ -26,21 +26,21 @@ jobs:
     strategy:
       matrix:
         include:
-          - name: "Xcode 16.4 (x64)"
-            image: "macos-15"
+          - name: "Xcode 26.6 (x64)"
+            image: "macos-26"
             osx_target_arch: "x86_64"
             vcpkg_triplet: "x64-osx"
             vcpkg_host_triplet: "arm64-osx"
-            xcode_dev_dir: "/Applications/Xcode_16.4.app"
+            xcode_dev_dir: "/Applications/Xcode_26.6.app"
             include_videos: false
             artifact_suffix: "x64"
             publish_artifact: true
-          - name: "Xcode 16.4 (ARM64)"
-            image: "macos-15"
+          - name: "Xcode 26.6 (ARM64)"
+            image: "macos-26"
             osx_target_arch: "arm64"
             vcpkg_triplet: "arm64-osx"
             vcpkg_host_triplet: "arm64-osx"
-            xcode_dev_dir: "/Applications/Xcode_16.4.app"
+            xcode_dev_dir: "/Applications/Xcode_26.6.app"
             include_videos: true
             artifact_suffix: "arm64"
             publish_artifact: true
@@ -51,7 +51,7 @@ jobs:
     runs-on: '${{ matrix.image }}'
     if: "!contains(github.event.head_commit.message, '[ci skip]')"
     env:
-      MACOSX_DEPLOYMENT_TARGET: '10.15'
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
       VSCMD_SKIP_SENDTELEMETRY: 1
       DESIRED_XCODE_DEV_DIR: '${{ matrix.xcode_dev_dir }}'
       WZ_INCLUDE_VIDEOS: '${{ matrix.include_videos }}'
@@ -119,7 +119,6 @@ jobs:
     - name: configure_mac.cmake
       working-directory: ./build
       env:
-        SENTRY_IO_DSN: '${{ secrets.CRASHREPORTING_SENTRY_IO_DSN }}'
         DISCORD_RPC_APPID: '${{ secrets.DISCORD_RPC_APPID }}'
       run: |
         ADDITIONAL_CMAKE_ARGUMENTS="-DCMAKE_OSX_ARCHITECTURES=${WZ_OSX_TARGET_ARCH};-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY=-;-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO;-DENABLE_DISCORD:BOOL=ON"
@@ -132,17 +131,19 @@ jobs:
         echo "ADDITIONAL_CMAKE_ARGUMENTS=${ADDITIONAL_CMAKE_ARGUMENTS}"
 
         WZ_ENABLE_SENTRY="false"
-        if [[ "${GITHUB_EVENT_NAME}" == "push" ]] && [[ "${GITHUB_REF}" == "refs/heads/master" ]]; then
-          WZ_ENABLE_SENTRY="true"
+        if [[ "${GITHUB_REPOSITORY}" == "Warzone2100/warzone2100" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]] && [[ "${GITHUB_REF}" == "refs/heads/master" ]]; then
+            WZ_ENABLE_SENTRY="true"
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_run" ]]; then
+            WZ_ENABLE_SENTRY="true"
+          fi
         fi
-        if [[ "${GITHUB_EVENT_NAME}" == "workflow_run" ]]; then
-          WZ_ENABLE_SENTRY="true"
-        fi
-        # Always build Sentry anyway, even if we don't pass the configuration to actually enable it
+        # Always build Sentry anyway, even if it isn't enabled (as a project build)
         ADDITIONAL_CMAKE_ARGUMENTS="${ADDITIONAL_CMAKE_ARGUMENTS};-DWZ_BUILD_SENTRY:BOOL=ON"
-        if [[ "${WZ_ENABLE_SENTRY}" == "true" ]] && [[ ! -z "${SENTRY_IO_DSN}" ]]; then
-          # Pass the configuration to enable it
-          ADDITIONAL_CMAKE_ARGUMENTS="${ADDITIONAL_CMAKE_ARGUMENTS};-DSENTRY_IO_DSN:STRING=${SENTRY_IO_DSN}"
+        if [[ "${WZ_ENABLE_SENTRY}" == "true" ]]; then
+          # A project build, which enables it
+          ADDITIONAL_CMAKE_ARGUMENTS="${ADDITIONAL_CMAKE_ARGUMENTS};-DWZ_PROJECT_BUILD:BOOL=ON"
         fi
         if [[ ! -z "${DISCORD_RPC_APPID}" ]]; then
           ADDITIONAL_CMAKE_ARGUMENTS="${ADDITIONAL_CMAKE_ARGUMENTS};-DDISCORD_RPC_APPID:STRING=${DISCORD_RPC_APPID}"

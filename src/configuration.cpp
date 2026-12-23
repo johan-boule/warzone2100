@@ -42,6 +42,7 @@
 #include "difficulty.h"
 #include "ingameop.h"
 #include "multiint.h"
+#include "profiles.h"
 #include "multiplay.h"
 #include "multistat.h"
 #include "rating.h"
@@ -61,6 +62,9 @@
 #include "terrain.h"
 #include "lib/netplay/netlobby.h"
 #include "hci/groups.h"
+#include "hud/hudsettings.h"
+#include "titleui/mainmenu.h"
+#include "titleui/menu/menuskin.h"
 
 #include <type_traits>
 
@@ -440,6 +444,10 @@ bool loadConfig()
 	atmosSetWeatherEnabled(iniGetBool("weather", true).value());
 	war_setGroupsMenuEnabled(iniGetBool("groupmenu", true).value());
 	setGroupButtonEnabled(war_getGroupsMenuEnabled());
+	hudLoadSettings([&iniGetIntegerOpt](const std::string &key) { return iniGetIntegerOpt(key); });
+	menuLoadSkinSettings([&iniGetIntegerOpt](const std::string &key) { return iniGetIntegerOpt(key); });
+	mainMenuLoadSettings([&iniGetIntegerOpt](const std::string &key) { return iniGetIntegerOpt(key); });
+	barMode = static_cast<UWORD>(std::max<int>(BAR_SELECTED, std::min<int>(iniGetInteger("healthBarMode", BAR_SELECTED).value(), BAR_LAST - 1)));
 	war_setOptionsButtonVisibility(iniGetInteger("optionsButtonVisibility", war_getOptionsButtonVisibility()).value());
 	setCameraAccel(iniGetBool("cameraAccel", true).value());
 	setDrawShadows(iniGetBool("shadows", true).value());
@@ -463,6 +471,7 @@ bool loadConfig()
 	}
 	setPinchToZoomTouchGesture(iniGetBool("pinchToZoom", getPinchToZoomTouchGesture()).value());
 	setPanTouchGesture(iniGetBool("touchPan", getPanTouchGesture()).value());
+	setTwistToRotateTouchGesture(iniGetBool("touchTwistToRotate", getTwistToRotateTouchGesture()).value());
 	setEdgeScrollOutsideWindowBounds(iniGetBool("edgeScrollOutsideWindow", getEdgeScrollOutsideWindowBounds()).value());
 	if (auto value = iniGetIntegerOpt("cursorScale"))
 	{
@@ -544,6 +553,7 @@ bool loadConfig()
 	war_setMPcolour(iniGetInteger("colourMP", -1).value());  // default is random (-1)
 	sstrcpy(game.name, iniGetString("gameName", _("My Game")).value().c_str());
 	sstrcpy(sPlayer, iniGetString("playerName", _("Player")).value().c_str());
+	profilesSetConfiguredId(iniGetString("profile", "").value());
 
 	// Set a default map to prevent hosting games without a map.
 	sstrcpy(game.map, DEFAULTSKIRMISHMAP);
@@ -565,6 +575,15 @@ bool loadConfig()
 	war_setMPPlayerReconnectWaitSeconds(iniGetInteger("playerReconnectWaitSecondsMP", war_getMPPlayerReconnectWaitSeconds()).value());
 	game.playerReconnectWaitSeconds = war_getMPPlayerReconnectWaitSeconds();
 	{
+		int unitLimitSettingMP = iniGetInteger("unitLimitSettingMP", war_getMPUnitLimitSetting()).value();
+		if (unitLimitSettingMP < UNIT_LIMIT_MIN || unitLimitSettingMP > UNIT_LIMIT_MAX)
+		{
+			debug(LOG_WARNING, "Unsupported / invalid unitLimitSettingMP value: %d; clamping to [%u, %u]", unitLimitSettingMP, (unsigned)UNIT_LIMIT_MIN, (unsigned)UNIT_LIMIT_MAX);
+		}
+		war_setMPUnitLimitSetting(static_cast<uint32_t>(std::max(unitLimitSettingMP, 0)));
+		setDesiredUnitLimitSetting(war_getMPUnitLimitSetting());
+	}
+	{
 		int chatModeMP = iniGetInteger("chatModeMP", static_cast<int>(war_getMPChatMode())).value();
 		if (chatModeMP < static_cast<int>(MP_CHAT_MODE::ON) || chatModeMP > static_cast<int>(MP_CHAT_MODE::QUICK_CHAT_ONLY))
 		{
@@ -573,6 +592,7 @@ bool loadConfig()
 		}
 		war_setMPChatMode(static_cast<MP_CHAT_MODE>(chatModeMP));
 	}
+	war_setLobbyChatLayout(static_cast<LOBBY_CHAT_LAYOUT>(iniGetInteger("lobbyChatLayout", static_cast<int>(war_getLobbyChatLayout())).value()));
 	bEnemyAllyRadarColor = iniGetBool("radarObjectMode", false).value();
 	radarDrawMode = (RADAR_DRAW_MODE)iniGetInteger("radarTerrainMode", RADAR_MODE_DEFAULT).value();
 	radarDrawMode = (RADAR_DRAW_MODE)MIN(NUM_RADAR_MODES - 1, radarDrawMode); // restrict to allowed values
@@ -860,6 +880,43 @@ bool loadConfig()
 		war_setMuzzleFlashLighting(value.value_or(true));
 	}
 	{
+		std::string menuBackgroundValue = iniGetString("menuBackground", "designbay").value();
+		if (menuBackgroundValue == "classic")
+		{
+			war_setMenuBackgroundMode(MENU_BACKGROUND_MODE::CLASSIC);
+		}
+		else if (menuBackgroundValue == "minimal")
+		{
+			war_setMenuBackgroundMode(MENU_BACKGROUND_MODE::DESIGN_BAY_MINIMAL_MOTION);
+		}
+		else
+		{
+			war_setMenuBackgroundMode(MENU_BACKGROUND_MODE::DESIGN_BAY);
+		}
+	}
+	{
+		std::string menuSceneQualityValue = iniGetString("menuSceneQuality", "auto").value();
+		if (menuSceneQualityValue == "low")
+		{
+			war_setMenuSceneQuality(MENU_SCENE_QUALITY::LOW);
+		}
+		else if (menuSceneQualityValue == "medium")
+		{
+			war_setMenuSceneQuality(MENU_SCENE_QUALITY::MEDIUM);
+		}
+		else if (menuSceneQualityValue == "high")
+		{
+			war_setMenuSceneQuality(MENU_SCENE_QUALITY::HIGH);
+		}
+		else
+		{
+			war_setMenuSceneQuality(MENU_SCENE_QUALITY::AUTO);
+		}
+	}
+	war_setMenuSceneSurprises(iniGetBool("menuSceneSurprises", true).value());
+	war_setMenuSceneOccasion(iniGetString("menuSceneOccasion", "").value());
+	war_setMenuSceneTimings(iniGetBool("menuSceneTimings", false).value());
+	{
 		std::string bloomValue = iniGetString("bloom", "low").value();
 		if (bloomValue == "off")
 		{
@@ -949,6 +1006,29 @@ bool loadConfig()
 				debug(LOG_WARNING, "Unsupported / invalid ssr value: \"%s\"; using \"off\"", ssrValue.c_str());
 			}
 			war_setSsrMode(SSR_MODE::OFF);
+		}
+	}
+	{
+		std::string contactShadowsValue = iniGetString("contactShadows", "off").value();
+		if (contactShadowsValue == "low")
+		{
+			war_setContactShadowsMode(CONTACT_SHADOWS_MODE::LOW);
+		}
+		else if (contactShadowsValue == "normal")
+		{
+			war_setContactShadowsMode(CONTACT_SHADOWS_MODE::NORMAL);
+		}
+		else if (contactShadowsValue == "high")
+		{
+			war_setContactShadowsMode(CONTACT_SHADOWS_MODE::HIGH);
+		}
+		else
+		{
+			if (contactShadowsValue != "off")
+			{
+				debug(LOG_WARNING, "Unsupported / invalid contactShadows value: \"%s\"; using \"off\"", contactShadowsValue.c_str());
+			}
+			war_setContactShadowsMode(CONTACT_SHADOWS_MODE::OFF);
 		}
 	}
 
@@ -1054,6 +1134,10 @@ bool saveConfig()
 	iniSetInteger("shake", (int)getShakeStatus());		// screenshake
 	iniSetBool("weather", atmosGetWeatherEnabled());
 	iniSetInteger("groupmenu", (int)war_getGroupsMenuEnabled());		// groups menu
+	iniSetInteger("healthBarMode", static_cast<int>(barMode));
+	hudSaveSettings([&iniSetInteger](const std::string &key, int value) { iniSetInteger(key, value); });
+	menuSaveSkinSettings([&iniSetInteger](const std::string &key, int value) { iniSetInteger(key, value); });
+	mainMenuSaveSettings([&iniSetInteger](const std::string &key, int value) { iniSetInteger(key, value); });
 	iniSetInteger("optionsButtonVisibility", (int)war_getOptionsButtonVisibility());
 	iniSetInteger("mouseflip", (int)(getInvertMouseStatus()));	// flipmouse
 	iniSetInteger("nomousewarp", (int)getMouseWarp());		// mouse warp
@@ -1063,6 +1147,7 @@ bool saveConfig()
 	iniSetMouseKeyOpt("mouseKeyRotate", getRotateMouseKey());
 	iniSetInteger("pinchToZoom", (int)(getPinchToZoomTouchGesture()));
 	iniSetInteger("touchPan", (int)(getPanTouchGesture()));
+	iniSetInteger("touchTwistToRotate", (int)(getTwistToRotateTouchGesture()));
 	iniSetInteger("edgeScrollOutsideWindow", (int)(getEdgeScrollOutsideWindowBounds()));
 	iniSetInteger("cursorScale", (int)war_getCursorScale());
 	iniSetInteger("textureCompression", (wz_texture_compression) ? 1 : 0);
@@ -1146,13 +1231,16 @@ bool saveConfig()
 		}
 		iniSetFromCString("playerName", (char *)sPlayer, 128);		// player name
 	}
+	iniSetString("profile", profilesConfiguredId());
 	iniSetInteger("colourMP", war_getMPcolour());
 	iniSetInteger("inactivityMinutesMP", war_getMPInactivityMinutes());
 	iniSetInteger("gameTimeLimitMinutesMP", war_getMPGameTimeLimitMinutes());
 	iniSetInteger("playerLeaveModeMP", (int)war_getMPPlayerLeaveMode());
 	iniSetInteger("playerReconnectWaitSecondsMP", (int)war_getMPPlayerReconnectWaitSeconds());
+	iniSetInteger("unitLimitSettingMP", (int)war_getMPUnitLimitSetting());
 	iniSetInteger("openSpectatorSlotsMP", war_getMPopenSpectatorSlots());
 	iniSetInteger("chatModeMP", static_cast<int>(war_getMPChatMode()));
+	iniSetInteger("lobbyChatLayout", static_cast<int>(war_getLobbyChatLayout()));
 	iniSetString("gfxbackend", to_string(war_getGfxBackend()));
 	iniSetInteger("minimizeOnFocusLoss", war_getMinimizeOnFocusLoss());
 	iniSetInteger("altEnterToggleMode", war_getToggleFullscreenMode());
@@ -1205,6 +1293,23 @@ bool saveConfig()
 		case HDR_LIGHTING_MODE::ON: iniSetString("hdrLighting", "on"); break;
 		case HDR_LIGHTING_MODE::AUTO: iniSetString("hdrLighting", "auto"); break;
 	}
+	switch (war_getMenuBackgroundMode())
+	{
+		case MENU_BACKGROUND_MODE::CLASSIC: iniSetString("menuBackground", "classic"); break;
+		case MENU_BACKGROUND_MODE::DESIGN_BAY: iniSetString("menuBackground", "designbay"); break;
+		case MENU_BACKGROUND_MODE::DESIGN_BAY_MINIMAL_MOTION: iniSetString("menuBackground", "minimal"); break;
+	}
+	switch (war_getMenuSceneQuality())
+	{
+		case MENU_SCENE_QUALITY::AUTO:
+		case MENU_SCENE_QUALITY::LIVE: /* (not a saved level) */ iniSetString("menuSceneQuality", "auto"); break;
+		case MENU_SCENE_QUALITY::LOW: iniSetString("menuSceneQuality", "low"); break;
+		case MENU_SCENE_QUALITY::MEDIUM: iniSetString("menuSceneQuality", "medium"); break;
+		case MENU_SCENE_QUALITY::HIGH: iniSetString("menuSceneQuality", "high"); break;
+	}
+	iniSetBool("menuSceneSurprises", war_getMenuSceneSurprises());
+	iniSetString("menuSceneOccasion", war_getMenuSceneOccasion());
+	iniSetBool("menuSceneTimings", war_getMenuSceneTimings());
 	switch (war_getBloomMode())
 	{
 		case BLOOM_MODE::OFF: iniSetString("bloom", "off"); break;
@@ -1227,6 +1332,13 @@ bool saveConfig()
 		case SSR_MODE::NORMAL: iniSetString("ssr", "normal"); break;
 		case SSR_MODE::HIGH: iniSetString("ssr", "high"); break;
 		case SSR_MODE::ULTRA: iniSetString("ssr", "ultra"); break;
+	}
+	switch (war_getContactShadowsMode())
+	{
+		case CONTACT_SHADOWS_MODE::OFF: iniSetString("contactShadows", "off"); break;
+		case CONTACT_SHADOWS_MODE::LOW: iniSetString("contactShadows", "low"); break;
+		case CONTACT_SHADOWS_MODE::NORMAL: iniSetString("contactShadows", "normal"); break;
+		case CONTACT_SHADOWS_MODE::HIGH: iniSetString("contactShadows", "high"); break;
 	}
 	iniSetString("defaultSkirmishAI", getDefaultSkirmishAI());
 	iniSetBool("audioCueGroupReporting", war_getPlayAudioCue_GroupReporting());
@@ -1360,6 +1472,7 @@ bool reloadMPConfig()
 	game.gameTimeLimitMinutes = war_getMPGameTimeLimitMinutes();
 	game.playerLeaveMode = war_getMPPlayerLeaveMode();
 	game.playerReconnectWaitSeconds = war_getMPPlayerReconnectWaitSeconds();
+	setDesiredUnitLimitSetting(war_getMPUnitLimitSetting());
 	game.blindMode = BLIND_MODE::NONE;
 
 	// restore group menus enabled setting (as tutorial may override it)

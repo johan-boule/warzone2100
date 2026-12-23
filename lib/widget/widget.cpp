@@ -30,6 +30,8 @@
 #include "lib/ivis_opengl/screen.h"
 #include "lib/netplay/netplay.h"
 #include "lib/gamelib/gtime.h"
+#include "lib/framework/input.h"
+#include "lib/framework/touch_input.h"
 
 #include "widget.h"
 
@@ -48,6 +50,7 @@
 #include "tip.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <unordered_set>
 #include <deque>
@@ -59,7 +62,7 @@ static	bool	bWidgetsActive = true;
 static auto psMouseOverWidget = std::weak_ptr<WIDGET>();
 static bool bMouseOverWheelScrollConsumer = false;
 static auto psClickDownWidgetScreen = std::shared_ptr<W_SCREEN>();
-static auto psMouseOverWidgetScreen = std::shared_ptr<W_SCREEN>();
+static auto psMouseOverWidgetScreen = std::weak_ptr<W_SCREEN>();
 static auto psLastRunScreen = std::weak_ptr<W_SCREEN>();
 
 struct WIDGET_KEYSTATE
@@ -69,6 +72,13 @@ public:
 	W_CONTEXT dragStartPos = W_CONTEXT::ZeroContext();
 	W_CONTEXT dragLastPos = W_CONTEXT::ZeroContext();
 	std::shared_ptr<WIDGET> capturedDragWidget;
+	// A touch press an ancestor's touch drag may yet take over (WIDGET::touchDragAxes), and where it started
+	std::weak_ptr<WIDGET> touchPressedWidget;
+	W_CONTEXT touchPressStart = W_CONTEXT::ZeroContext();
+	// The pressed widget's own drag, held back until the touch slop decides whose it is
+	bool touchDragHeld = false;
+	// The ancestor that took the drag over (the pointer's hover goes to it until the release)
+	std::weak_ptr<WIDGET> touchDragContainer;
 public:
 	void reset()
 	{
@@ -76,9 +86,21 @@ public:
 		dragStartPos = W_CONTEXT::ZeroContext();
 		dragLastPos = W_CONTEXT::ZeroContext();
 		capturedDragWidget.reset();
+		resetTouch();
+	}
+	void resetTouch()
+	{
+		touchPressedWidget.reset();
+		touchPressStart = W_CONTEXT::ZeroContext();
+		touchDragHeld = false;
+		touchDragContainer.reset();
 	}
 };
 static std::array<WIDGET_KEYSTATE, WKEY_SECONDARY + 1> widgetKeyCurrentState;
+// The rest of a touch press that a second finger cancelled: its moves only hover, and its release does nothing
+static bool touchPressCancelledUntilRelease = false;
+// The widget a touch drag was last taken over by: while it goes on scrolling (a flick), the hover stays on it
+static std::weak_ptr<WIDGET> lastTouchDragContainer;
 
 static WIDGET_AUDIOCALLBACK AudioCallback = nullptr;
 static SWORD HilightAudioID = -1;
@@ -174,7 +196,7 @@ void widgReset(void)
 void widgShutDown(void)
 {
 	psClickDownWidgetScreen = nullptr;
-	psMouseOverWidgetScreen = nullptr;
+	psMouseOverWidgetScreen.reset();
 	for (auto& state : widgetKeyCurrentState)
 	{
 		state.reset();
@@ -404,7 +426,7 @@ static bool isScreenARegisteredOverlay(const std::shared_ptr<W_SCREEN> &psScreen
 
 bool isMouseOverScreen(const std::shared_ptr<W_SCREEN>& psScreen)
 {
-	return psMouseOverWidgetScreen == psScreen;
+	return psMouseOverWidgetScreen.lock() == psScreen;
 }
 
 static void findMagnetTargetRecursive(const std::shared_ptr<WIDGET>& psWidget, const WzRect& clipRect, Vector2i screenPos, Vector2f moveDir, float moveMagnitude, int searchRange, float minAlongMotion, bool excludeContainingPoint, optional<WidgetMagnetTarget>& best, float& bestScore)
@@ -498,7 +520,7 @@ std::shared_ptr<W_SCREEN> widgGetLastRunScreen()
 
 std::shared_ptr<W_SCREEN> widgGetMouseOverScreen()
 {
-	return psMouseOverWidgetScreen;
+	return psMouseOverWidgetScreen.lock();
 }
 
 optional<WidgetMagnetTarget> widgFindGamepadCursorMagnetTarget(const std::shared_ptr<W_SCREEN>& baseScreen, Vector2i screenPos, Vector2f moveDir, int searchRange, float minAlongMotion, bool excludeContainingPoint, const std::shared_ptr<W_SCREEN>& onlyScreen)
@@ -526,9 +548,9 @@ optional<WidgetMagnetTarget> widgFindGamepadCursorMagnetTarget(const std::shared
 
 bool isMouseOverScreenOverlayChild(int mx, int my)
 {
-	if (psMouseOverWidgetScreen != nullptr)
+	if (auto mouseOverScreen = psMouseOverWidgetScreen.lock())
 	{
-		return isScreenARegisteredOverlay(psMouseOverWidgetScreen);
+		return isScreenARegisteredOverlay(mouseOverScreen);
 	}
 	bool bMouseIsOverOverlayChild = false;
 	if (auto mouseOverWidget = psMouseOverWidget.lock())
@@ -1058,6 +1080,47 @@ bool isMouseOverSomeWidget(const std::shared_ptr<W_SCREEN> &psScreen)
 	return false;
 }
 
+// The widget the pointer would be over at a point (global coordinates): on an overlay screen, or else on psScreen
+static std::shared_ptr<WIDGET> widgetUnderPoint(const std::shared_ptr<W_SCREEN> &psScreen, int x, int y)
+{
+	std::shared_ptr<WIDGET> target;
+	forEachOverlayScreen([&target, x, y](const OverlayScreen& overlay) -> bool
+	{
+		W_CONTEXT context = W_CONTEXT::ZeroContext();
+		context.mx = x;
+		context.my = y;
+		target = overlay.psScreen->psForm->findMouseTargetRecursive(&context, WKEY_NONE, true);
+		return !target;
+	});
+	if (!target && psScreen != nullptr && psScreen->psForm != nullptr)
+	{
+		W_CONTEXT context = W_CONTEXT::ZeroContext();
+		context.mx = x;
+		context.my = y;
+		target = psScreen->psForm->findMouseTargetRecursive(&context, WKEY_NONE, true);
+	}
+	return target;
+}
+
+std::shared_ptr<WIDGET> widgPointerTarget(const std::shared_ptr<W_SCREEN> &psScreen, int x, int y)
+{
+	std::shared_ptr<WIDGET> target = widgetUnderPoint(psScreen, x, y);
+	if (!target || !target->visible() || target->transparentToMouse())
+	{
+		return nullptr;
+	}
+	if (psScreen != nullptr && target == psScreen->psForm)
+	{
+		return nullptr;
+	}
+	return target;
+}
+
+bool widgPointerHitTest(const std::shared_ptr<W_SCREEN> &psScreen, int x, int y)
+{
+	return widgPointerTarget(psScreen, x, y) != nullptr;
+}
+
 /* Return the user data for a widget */
 void *widgGetUserData(const std::shared_ptr<W_SCREEN> &psScreen, UDWORD id)
 {
@@ -1332,6 +1395,78 @@ bool WIDGET::hitTest(int x, int y) const
 	return hitTestResult;
 }
 
+/* How far (logical pixels) from a widget a near touch may land */
+static const int NEAR_TOUCH_RANGE = 12;
+
+static W_CONTEXT contextForWidget(const W_CONTEXT &screenContext, const WIDGET &widget);
+
+struct WIDGET::NearTouchTarget
+{
+	std::shared_ptr<WIDGET> widget;
+	Vector2i point = Vector2i(0, 0); ///< where the press lands (screen coordinates)
+	int distanceSq = INT_MAX;
+};
+
+/* Finds the nearest widget that takes near touches among this widget's children, clipped to their ancestors */
+void WIDGET::findNearTouchTargetRecursive(const WzRect &clipRect, Vector2i touch, NearTouchTarget &best) const
+{
+	if (!allowChildGamepadCursorMagnetTargets())
+	{
+		return;  // (its children can't be clicked either)
+	}
+	const auto distanceSqTo = [touch](Vector2i point) {
+		const Vector2i delta = point - touch;
+		return delta.x * delta.x + delta.y * delta.y;
+	};
+	for (auto i = childWidgets.size(); i--;)
+	{
+		const auto &child = childWidgets[i];
+		if (!child->visible())
+		{
+			continue;
+		}
+		const WzRect geometry = child->screenGeometry();
+		const int left = std::max(clipRect.left(), geometry.left());
+		const int top = std::max(clipRect.top(), geometry.top());
+		const int right = std::min(clipRect.right(), geometry.right());
+		const int bottom = std::min(clipRect.bottom(), geometry.bottom());
+		if (right <= left || bottom <= top)
+		{
+			continue;
+		}
+		const Vector2i nearest(std::clamp(touch.x, left, right - 1), std::clamp(touch.y, top, bottom - 1));
+		const int rectDistanceSq = distanceSqTo(nearest);
+		if (rectDistanceSq > NEAR_TOUCH_RANGE * NEAR_TOUCH_RANGE || rectDistanceSq >= best.distanceSq)
+		{
+			continue;  // (out of range, or nothing in it can be nearer)
+		}
+		if (!child->transparentToMouse() && child->takesNearTouches())
+		{
+			// Step toward the center until the hit test passes (at once, unless it's custom)
+			const Vector2i toCenter((left + right) / 2 - nearest.x, (top + bottom) / 2 - nearest.y);
+			const int steps = std::max({std::abs(toCenter.x), std::abs(toCenter.y), 1});
+			for (int step = 0; step <= steps; ++step)
+			{
+				const Vector2i point(nearest.x + toCenter.x * step / steps, nearest.y + toCenter.y * step / steps);
+				const int distanceSq = distanceSqTo(point);
+				if (distanceSq >= best.distanceSq)
+				{
+					break;
+				}
+				if (child->hitTest(point.x - geometry.x() + child->x(), point.y - geometry.y() + child->y()))
+				{
+					best = NearTouchTarget{child, point, distanceSq};
+					break;
+				}
+			}
+		}
+		else if (child->passesNearTouches() || child->transparentToMouse())
+		{
+			child->findNearTouchTargetRecursive(WzRect(left, top, right - left, bottom - top), touch, best);
+		}
+	}
+}
+
 std::shared_ptr<WIDGET> WIDGET::findMouseTargetRecursive(W_CONTEXT *psContext, WIDGET_KEY key, bool wasPressed)
 {
 	std::shared_ptr<WIDGET> widgProcessedClick = nullptr;
@@ -1380,6 +1515,21 @@ std::shared_ptr<WIDGET> WIDGET::findMouseTargetRecursive(W_CONTEXT *psContext, W
 		return nullptr;
 	}
 
+	if (isPassingNearTouches && inputLastPointerInputWasTouch())
+	{
+		const W_CONTEXT screenContext = psContext->convertToScreenContext();
+		NearTouchTarget nearest;
+		findNearTouchTargetRecursive(screenGeometry(), Vector2i(screenContext.mx, screenContext.my), nearest);
+		if (nearest.widget)
+		{
+			W_CONTEXT targetContext(screenContext);
+			targetContext.mx = nearest.point.x;
+			targetContext.my = nearest.point.y;
+			*psContext = contextForWidget(targetContext, *nearest.widget);
+			return nearest.widget;
+		}
+	}
+
 	return shared_from_this();
 }
 
@@ -1416,16 +1566,17 @@ static void widgProcessMouseOver(const std::shared_ptr<WIDGET>& widget, W_CONTEX
 				lockedScreen->lastHighlight = widget;  // Mark that the mouse is over a widget (if we haven't already).
 				widget->highlight(psContext);
 			}
-			if (psMouseOverWidgetScreen != lockedScreen)
+			auto previousScreen = psMouseOverWidgetScreen.lock();
+			if (previousScreen != lockedScreen)
 			{
-				if (psMouseOverWidgetScreen)
+				if (previousScreen)
 				{
 					// ensure the last mouseOverWidgetScreen receives highlightLost event
-					if (auto lockedLastHighlight = psMouseOverWidgetScreen->lastHighlight.lock())
+					if (auto lockedLastHighlight = previousScreen->lastHighlight.lock())
 					{
 						lockedLastHighlight->highlightLost();
 					}
-					psMouseOverWidgetScreen->lastHighlight.reset();
+					previousScreen->lastHighlight.reset();
 				}
 				// update psMouseOverWidgetScreen
 				psMouseOverWidgetScreen = lockedScreen;
@@ -1436,15 +1587,91 @@ static void widgProcessMouseOver(const std::shared_ptr<WIDGET>& widget, W_CONTEX
 			// Note: There are rare exceptions where this can happen, if a WIDGET is doing something funky like drawing widgets it hasn't attached.
 			// (e.g. a dropdown forwarding highlight targeting to its displayed selected item)
 			// Still deliver highlightLost to the prior highlight, so it is not left stuck highlighted
-			if (psMouseOverWidgetScreen)
+			if (auto previousScreen = psMouseOverWidgetScreen.lock())
 			{
-				if (auto lockedLastHighlight = psMouseOverWidgetScreen->lastHighlight.lock())
+				if (auto lockedLastHighlight = previousScreen->lastHighlight.lock())
 				{
 					lockedLastHighlight->highlightLost();
 				}
-				psMouseOverWidgetScreen->lastHighlight.reset();
+				previousScreen->lastHighlight.reset();
 			}
-			psMouseOverWidgetScreen = nullptr;
+			psMouseOverWidgetScreen.reset();
+		}
+	}
+}
+
+/* How far (logical pixels) a touch moves before it's a drag rather than a press */
+static const int TOUCH_DRAG_SLOP = 8;
+
+static bool isTouchPress(WIDGET_KEY key)
+{
+	return key == WKEY_PRIMARY && inputLastPointerInputWasTouch();
+}
+
+/* A screen position as a widget's events have it (relative to its parent) */
+static W_CONTEXT contextForWidget(const W_CONTEXT &screenContext, const WIDGET &widget)
+{
+	W_CONTEXT context(screenContext);
+	if (auto parent = widget.parent())
+	{
+		context.xOffset = parent->screenPosX();
+		context.yOffset = parent->screenPosY();
+		context.mx -= context.xOffset;
+		context.my -= context.yOffset;
+	}
+	return context;
+}
+
+bool WIDGET::touchPressMayBeTakenOver(WIDGET_KEY key)
+{
+	if (!isTouchPress(key))
+	{
+		return false;
+	}
+	// (the widget itself counts: a list pressed between its items scrolls too)
+	const uint8_t own = static_cast<uint8_t>(capturesMouseDrag(key) ? capturedDragAxes() : WzDragAxes::None);
+	for (auto ancestor = shared_from_this(); ancestor != nullptr; ancestor = ancestor->parent())
+	{
+		if ((static_cast<uint8_t>(ancestor->touchDragAxes()) & ~own) != 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/* A touch that has moved past the slop: the nearest widget scrolling its way (the pressed one or an ancestor)
+ * takes the drag over */
+static void widgDecideTouchDrag(WIDGET_KEYSTATE &state, WIDGET_KEY key, int mx, int my)
+{
+	auto pressed = state.touchPressedWidget.lock();
+	if (pressed == nullptr)
+	{
+		return;
+	}
+	const int dx = mx - state.touchPressStart.mx;
+	const int dy = my - state.touchPressStart.my;
+	if (std::max(std::abs(dx), std::abs(dy)) <= TOUCH_DRAG_SLOP)
+	{
+		return;
+	}
+	const WzDragAxes axis = std::abs(dx) > std::abs(dy) ? WzDragAxes::Horizontal : WzDragAxes::Vertical;
+	state.touchPressedWidget.reset();
+	state.touchDragHeld = false;
+	if (state.capturedDragWidget == pressed && hasDragAxis(pressed->capturedDragAxes(), axis))
+	{
+		return;  // the pressed widget's own drag
+	}
+	for (auto ancestor = pressed; ancestor != nullptr; ancestor = ancestor->parent())
+	{
+		if (ancestor->visible() && hasDragAxis(ancestor->touchDragAxes(), axis))
+		{
+			pressed->pressCancelled(key);
+			state.capturedDragWidget = ancestor;
+			state.dragStartPos = state.dragLastPos = state.touchPressStart;
+			state.touchDragContainer = ancestor;
+			lastTouchDragContainer = ancestor;
+			return;
 		}
 	}
 }
@@ -1455,6 +1682,26 @@ static void widgProcessMouseClick(const std::shared_ptr<WIDGET>& widget, W_CONTE
 
 	if (widget->isMouseOverWidget())
 	{
+		if (wasPressed && isTouchPress(key))
+		{
+			// A widget may take the touch presses inside it (ex. to stop its own scrolling)
+			for (auto interceptor = widget; interceptor != nullptr; interceptor = interceptor->parent())
+			{
+				if (interceptor->interceptsTouchPress())
+				{
+					const W_CONTEXT screenContext = psContext->convertToScreenContext();
+					W_CONTEXT interceptorContext = contextForWidget(screenContext, *interceptor);
+					interceptor->clicked(&interceptorContext, key);
+					psClickDownWidgetScreen = interceptor->screenPointer.lock();
+					auto &state = widgetKeyCurrentState[key];
+					state.capturedDragWidget = interceptor;
+					state.dragLastPos = state.dragStartPos = screenContext;
+					state.touchDragContainer = interceptor;
+					lastTouchDragContainer = interceptor;
+					return;
+				}
+			}
+		}
 		auto psClickedWidget = widget->processClick(psContext, key, wasPressed);
 		if (!psClickedWidget)
 		{
@@ -1467,6 +1714,13 @@ static void widgProcessMouseClick(const std::shared_ptr<WIDGET>& widget, W_CONTE
 			{
 				widgetKeyCurrentState[key].capturedDragWidget = psClickedWidget;
 				widgetKeyCurrentState[key].dragLastPos = widgetKeyCurrentState[key].dragStartPos = psContext->convertToScreenContext();
+			}
+			if (psClickedWidget->touchPressMayBeTakenOver(key))
+			{
+				auto &state = widgetKeyCurrentState[key];
+				state.touchPressedWidget = psClickedWidget;
+				state.touchPressStart = psContext->convertToScreenContext();
+				state.touchDragHeld = state.capturedDragWidget == psClickedWidget;
 			}
 		}
 		else
@@ -1549,6 +1803,60 @@ void WIDGET::processMouseDragEvent(const W_CONTEXT &sContext, WIDGET_KEY wkey, W
 	}
 }
 
+// The widget at a point (global coordinates) that takes touch transforms: the one under it, or an ancestor
+static std::shared_ptr<WIDGET> touchTransformTargetAt(const std::shared_ptr<W_SCREEN> &psScreen, int x, int y)
+{
+	for (std::shared_ptr<WIDGET> target = widgetUnderPoint(psScreen, x, y); target != nullptr; target = target->parent())
+	{
+		if (target->visible() && target->acceptsTouchTransform())
+		{
+			return target;
+		}
+	}
+	return nullptr;
+}
+
+// A two-finger transform on the UI, or a trackpad pinch over it, goes to the widget under it that takes transforms
+static void widgDeliverTouchTransform(const std::shared_ptr<W_SCREEN> &psScreen)
+{
+	const auto update = consumeTouchTransform(TouchRoute::Ui);
+	if (!update.has_value())
+	{
+		return;
+	}
+	const int x = (update->fromTouchscreen) ? static_cast<int>(update->transform.focalX) : mouseX();
+	const int y = (update->fromTouchscreen) ? static_cast<int>(update->transform.focalY) : mouseY();
+	if (auto target = touchTransformTargetAt(psScreen, x, y))
+	{
+		target->touchTransform(update.value());
+	}
+}
+
+// Ends a press without activating anything: the pressed widget, and a widget that captured the drag, get
+// pressCancelled() rather than a release
+static void widgCancelPress(WIDGET_KEY key)
+{
+	auto &state = widgetKeyCurrentState[key];
+	std::vector<std::shared_ptr<WIDGET>> involved = {state.touchPressedWidget.lock(), state.capturedDragWidget};
+	if (auto mouseOverScreen = psMouseOverWidgetScreen.lock())
+	{
+		involved.push_back(mouseOverScreen->lastHighlight.lock());
+		mouseOverScreen->lastHighlight.reset();
+	}
+	std::vector<std::shared_ptr<WIDGET>> cancelled;
+	for (const auto &widget : involved)
+	{
+		if (widget && std::find(cancelled.begin(), cancelled.end(), widget) == cancelled.end())
+		{
+			widget->pressCancelled(key);
+			cancelled.push_back(widget);
+		}
+	}
+	state.capturedDragWidget.reset();
+	psClickDownWidgetScreen.reset();
+	state.reset();
+}
+
 /* Execute a set of widgets for one cycle.
  * Returns a list of activated widgets.
  */
@@ -1587,7 +1895,16 @@ WidgetTriggers const &widgRunScreen(const std::shared_ptr<W_SCREEN> &psScreen)
 			{
 			case MousePress::Press: pressed = true; break;
 			case MousePress::Release: pressed = false; break;
+			case MousePress::Cancel: widgCancelPress(wkey); continue;
 			default: continue;
+			}
+			if (wkey == WKEY_PRIMARY && touchPressCancelledUntilRelease)
+			{
+				touchPressCancelledUntilRelease = false;
+				if (!pressed)
+				{
+					continue;
+				}
 			}
 
 			sContext = W_CONTEXT::ZeroContext();
@@ -1595,6 +1912,10 @@ WidgetTriggers const &widgRunScreen(const std::shared_ptr<W_SCREEN> &psScreen)
 			sContext.my = c->pos.y;
 			std::shared_ptr<WIDGET> mouseOverWidget = nullptr;
 
+			if (!pressed)
+			{
+				widgetKeyCurrentState[wkey].resetTouch();
+			}
 			if (!pressed || (pressed && widgetKeyCurrentState[wkey].capturedDragWidget != nullptr))
 			{
 				if (widgetKeyCurrentState[wkey].capturedDragWidget)
@@ -1635,6 +1956,8 @@ WidgetTriggers const &widgRunScreen(const std::shared_ptr<W_SCREEN> &psScreen)
 		}
 	}
 
+	widgDeliverTouchTransform(psScreen);
+
 	sContext = W_CONTEXT::ZeroContext();
 	sContext.mx = mouseX();
 	sContext.my = mouseY();
@@ -1642,21 +1965,60 @@ WidgetTriggers const &widgRunScreen(const std::shared_ptr<W_SCREEN> &psScreen)
 	// For each current key state
 	for (int key = WKEY_PRIMARY; key <= WKEY_SECONDARY; ++key)
 	{
+		if (widgetKeyCurrentState[key].pressed)
+		{
+			widgDecideTouchDrag(widgetKeyCurrentState[key], static_cast<WIDGET_KEY>(key), sContext.mx, sContext.my);
+		}
 		// If widget_key is captured, and is down at the end of this batch of mouse events
-		if (widgetKeyCurrentState[key].pressed && widgetKeyCurrentState[key].capturedDragWidget)
+		if (widgetKeyCurrentState[key].pressed && widgetKeyCurrentState[key].capturedDragWidget && !widgetKeyCurrentState[key].touchDragHeld)
 		{
 			// Trigger a mouseDragged event for the capture widget, with the final position (sourced from mouseX / mouseY)
 			WIDGET::processMouseDragEvent(sContext, static_cast<WIDGET_KEY>(key), &widgetKeyCurrentState[key], false);
 		}
 	}
 
-	std::shared_ptr<WIDGET> mouseOverWidget = nullptr;
-	forEachOverlayScreen([&sContext, &mouseOverWidget](const OverlayScreen& overlay) -> bool
+	// A second finger on the UI ends a touch press without activating anything (ex. for a pinch), unless a list or a
+	// swipe has taken the touch over
+	auto &primary = widgetKeyCurrentState[WKEY_PRIMARY];
+	if (primary.pressed && isTouchPress(WKEY_PRIMARY) && inputTouchFingersDown(TouchRoute::Ui) > 1 && primary.touchDragContainer.expired())
 	{
-		mouseOverWidget = overlay.psScreen->psForm->findMouseTargetRecursive(&sContext, WKEY_NONE, true);
-		return !mouseOverWidget;
-	});
-	if (!mouseOverWidget)
+		widgCancelPress(WKEY_PRIMARY);
+		touchPressCancelledUntilRelease = true;
+	}
+
+	std::shared_ptr<WIDGET> mouseOverWidget = nullptr;
+	// While a touch drag is taken over, the pointer is over the widget scrolling (no hover under the moving finger)
+	for (int key = WKEY_PRIMARY; key <= WKEY_SECONDARY && mouseOverWidget == nullptr; ++key)
+	{
+		if (widgetKeyCurrentState[key].pressed)
+		{
+			mouseOverWidget = widgetKeyCurrentState[key].touchDragContainer.lock();
+		}
+	}
+	if (mouseOverWidget == nullptr)
+	{
+		auto scrolling = lastTouchDragContainer.lock();
+		if (scrolling != nullptr && scrolling->isTouchScrolling())
+		{
+			mouseOverWidget = scrolling;
+		}
+	}
+	// After a finger lifts, nothing is under the pointer (it stays where the finger was, but nothing hovers there)
+	const bool fingerLifted = mouseOverWidget == nullptr && inputLastPointerInputWasTouch()
+		&& !widgetKeyCurrentState[WKEY_PRIMARY].pressed && !widgetKeyCurrentState[WKEY_SECONDARY].pressed;
+	if (mouseOverWidget != nullptr)
+	{
+		sContext = contextForWidget(sContext, *mouseOverWidget);
+	}
+	else if (!fingerLifted)
+	{
+		forEachOverlayScreen([&sContext, &mouseOverWidget](const OverlayScreen& overlay) -> bool
+		{
+			mouseOverWidget = overlay.psScreen->psForm->findMouseTargetRecursive(&sContext, WKEY_NONE, true);
+			return !mouseOverWidget;
+		});
+	}
+	if (!mouseOverWidget && !fingerLifted)
 	{
 		mouseOverWidget = psScreen->psForm->findMouseTargetRecursive(&sContext, WKEY_NONE, true);
 	}
@@ -1666,15 +2028,15 @@ WidgetTriggers const &widgRunScreen(const std::shared_ptr<W_SCREEN> &psScreen)
 	}
 	else
 	{
-		if (psMouseOverWidgetScreen)
+		if (auto previousScreen = psMouseOverWidgetScreen.lock())
 		{
 			// deliver highlightLost before forgetting the screen, so no
 			// widget is left stuck in its highlighted state
-			if (auto lockedLastHighlight = psMouseOverWidgetScreen->lastHighlight.lock())
+			if (auto lockedLastHighlight = previousScreen->lastHighlight.lock())
 			{
 				lockedLastHighlight->highlightLost();
 			}
-			psMouseOverWidgetScreen->lastHighlight.reset();
+			previousScreen->lastHighlight.reset();
 		}
 		psMouseOverWidgetScreen.reset();
 	}
@@ -1725,7 +2087,7 @@ void W_SCREEN::setReturn(const std::shared_ptr<WIDGET> &psWidget)
 
 void WIDGET::displayRecursive(WidgetGraphicsContext const &context)
 {
-	bool widgetIsClipped = !context.clipContains(geometry());
+	bool widgetIsClipped = context.drawsPartiallyClipped() ? !context.clipIntersects(geometry(), nullptr) : !context.clipContains(geometry());
 
 	if (!widgetIsClipped)
 	{
@@ -1961,6 +2323,13 @@ WidgetGraphicsContext WidgetGraphicsContext::setAllowChildDisplayRecursiveIfSelf
 	return newContext;
 }
 
+WidgetGraphicsContext WidgetGraphicsContext::setDrawPartiallyClipped(bool val) const
+{
+	WidgetGraphicsContext newContext(*this);
+	newContext.drawPartiallyClipped = val;
+	return newContext;
+}
+
 std::weak_ptr<WIDGET> getMouseOverWidget()
 {
 	return psMouseOverWidget;
@@ -1969,4 +2338,42 @@ std::weak_ptr<WIDGET> getMouseOverWidget()
 std::chrono::milliseconds widgGetClickHoldMS()
 {
 	return std::chrono::milliseconds(2000); // TODO: Make this configurable?
+}
+
+static std::function<std::chrono::milliseconds ()> touchLongPressDelay;
+static std::function<bool (WIDGET &)> touchLongPressHandler;
+
+bool widgTouchPressedLookWaits(bool pressMayBeTakenOver, const optional<std::chrono::steady_clock::time_point> &pressStart)
+{
+	static constexpr std::chrono::milliseconds TOUCH_PRESSED_LOOK_DELAY(100);
+	return pressMayBeTakenOver && pressStart.has_value() && std::chrono::steady_clock::now() - *pressStart < TOUCH_PRESSED_LOOK_DELAY;
+}
+
+void widgSetTouchLongPress(std::function<std::chrono::milliseconds ()> delay, std::function<bool (WIDGET &)> handler)
+{
+	touchLongPressDelay = std::move(delay);
+	touchLongPressHandler = std::move(handler);
+}
+
+WzTouchLongPress widgOfferTouchLongPress(WIDGET &widget, std::chrono::steady_clock::time_point since)
+{
+	if (!touchLongPressHandler || !touchLongPressDelay)
+	{
+		return WzTouchLongPress::Declined;
+	}
+	if (std::chrono::steady_clock::now() - since < touchLongPressDelay())
+	{
+		return WzTouchLongPress::NotYet;
+	}
+	if (!touchLongPressHandler(widget))
+	{
+		return WzTouchLongPress::Declined;
+	}
+	// The press is over: no list takes it over now
+	auto &state = widgetKeyCurrentState[WKEY_PRIMARY];
+	if (state.touchPressedWidget.lock().get() == &widget)
+	{
+		state.resetTouch();
+	}
+	return WzTouchLongPress::Taken;
 }

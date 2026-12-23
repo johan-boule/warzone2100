@@ -32,11 +32,15 @@
 #include "structure.h"
 #include "input/manager.h"
 #include "input/keyconfig.h"
+#include "clickmodifiers.h"
 #include <glm/fwd.hpp>
 
 #include <nonstd/optional.hpp>
 using nonstd::optional;
 using nonstd::nullopt;
+
+class OrderSource;
+class WorldPoint;
 
 /* Initialise the display system */
 bool dispInitialise();
@@ -55,6 +59,34 @@ void processGamepadCameraInput();
 /*don't want to do any of these whilst in the Intelligence Screen*/
 void processMouseClickInput();
 
+/* Clicks in the 3D view. The modifiers are the keys held (ClickModifiers::fromKeyboard() for the mouse). With
+ * rightClickOrders, the primary and secondary clicks swap meanings, as with the "right-click orders" option. The
+ * caller picks the target (ex. objectAt(at)) and sets the order source. */
+/// The primary click (the left button): selects, or orders the selection
+void worldPrimaryAction(const WorldPoint &at, BASE_OBJECT *target, const ClickModifiers &modifiers, bool rightClickOrders);
+/// The secondary click (the right button)
+void worldSecondaryAction(const WorldPoint &at, BASE_OBJECT *target, const ClickModifiers &modifiers, bool rightClickOrders);
+/// The primary double-click
+void worldDoubleAction(BASE_OBJECT *target);
+/// Clears the selection, as a secondary click on empty ground does
+void worldDeselect();
+
+/// Mints an order source for a click in the 3D view. The record carries the point, in screen space and as the
+/// ground under it (-1 without terrain there), and whether the click came from a touchscreen.
+OrderSource pointerOrderSource(const WorldPoint &at, bool viaTouch);
+
+/// Moves the camera so the ground under one screen point moves to another (both from the last drawn frame)
+void cameraDragGround(float fromX, float fromY, float toX, float toY);
+/// Moves the camera to a world position (x, z) within the scroll limits, and returns where it ended up
+Vector2i cameraMoveTo(Vector2i world);
+
+/* The selection box, in screen coordinates */
+void worldSelectionBoxDrag(int x1, int y1, int x2, int y2);
+/// Selects what the box covers, replacing the selection unless the modifiers add to it
+void worldSelectionBoxEnd(int x, int y, const ClickModifiers &modifiers);
+/// Removes the box without selecting anything
+void worldSelectionBoxCancel();
+
 void resetScroll();
 
 bool DrawnInLastFrame(SDWORD Frame);
@@ -62,7 +94,7 @@ bool DrawnInLastFrame(SDWORD Frame);
 // Clear all selections
 void clearSelection();
 // deal with selecting a droid
-void dealWithDroidSelect(DROID *psDroid, bool bDragBox);
+void dealWithDroidSelect(DROID *psDroid, bool bDragBox, const ClickModifiers &modifiers);
 
 void	setInvertMouseStatus(bool val);
 bool	getInvertMouseStatus();
@@ -81,6 +113,9 @@ void	setPinchToZoomTouchGesture(bool enabled);
 
 bool	getPanTouchGesture();
 void	setPanTouchGesture(bool enabled);
+
+bool	getTwistToRotateTouchGesture();
+void	setTwistToRotateTouchGesture(bool enabled);
 
 void	setDrawShadows(bool val);
 bool	getDrawShadows();
@@ -122,6 +157,7 @@ struct DragBox3D
 	int y2;
 	DragState status;
 	float pulse = 0;
+	ClickModifiers modifiers;   ///< (once released) what the selection is done with
 };
 
 struct WallDrag
@@ -221,10 +257,24 @@ bool CheckInScrollLimitsCamera(const WorldMapState& mapState, SDWORD *xPos, SDWO
 bool CheckScrollLimits(const WorldMapState& mapState);
 
 BASE_OBJECT	*mouseTarget();
+/// The object at a point: a unit drawn there, or else the structure or feature on its tile
+BASE_OBJECT *objectAt(const WorldPoint &at);
+/// The object a touch at a point means: the one at the point, or else the nearest within radius logical pixels of
+/// the player's own objects (with nothing selected) or of the enemies (with armed units selected). Null for the
+/// ground and for a delivery point.
+BASE_OBJECT *worldTouchTargetAt(const WorldPoint &at, int radius);
+/// The player's delivery point drawn at a screen point
+FLAG_POSITION *deliveryPointAt(Vector2i screen);
 
 void cancelDeliveryRepos();
 void startDeliveryPosition(FLAG_POSITION *psFlag);
+/// Puts the delivery point being repositioned at a ground position rather than at the pointer (none: the pointer)
+void setDeliveryReposAnchor(nonstd::optional<Vector2i> ground);
 bool deliveryReposValid();
+/// Whether a delivery point is being repositioned
+bool deliveryReposInProgress();
+/// Puts the delivery point being repositioned where it is now
+void finishDeliveryPosition();
 void processDeliveryRepos();
 void renderDeliveryRepos(const glm::mat4 &viewMatrix, const glm::mat4 &perspectiveViewMatrix);
 bool deliveryReposFinished(FLAG_POSITION *psFlag = nullptr);

@@ -96,9 +96,15 @@ struct BlueprintAttachment
 /// At materialize time, `BlueprintMaterializer` maps `producerPass` to the producer's
 /// runtime `PassHandle` and emits a `ReadDesc` on the consumer pass. The compiler /
 /// backend use that to insert barriers and to resolve inputs in `RenderPassContext`.
+///
+/// With `earlierFrameSurface`, the read is of what that pipeline surface holds from an earlier frame
+/// (no pass of this graph writes it): the materializer emits an `ExplicitTexture` read of it, which the
+/// backend transitions from its runtime-tracked layout.
 /// </summary>
 struct BlueprintReadEdge
 {
+	/// A pipeline surface written by an earlier frame (the producer fields are then unused).
+	optional<PipelineSurfaceId> earlierFrameSurface;
 	/// Stable identity of the pass that wrote the attachment being read.
 	PassId producerPass = PassId::Count;
 	/// Which output of the producer (color, depth, resolve, …).
@@ -124,6 +130,26 @@ enum class ViewportRule : uint8_t
 	ColorTarget,
 	/// Shadow cascade map size; use `BlueprintPass::viewportCascadeIndex` to pick the cascade.
 	DepthCascade,
+	/// Depth attachment's resolved size (depth-only passes into a non-cascade surface, ex. the Design Bay shadow atlas).
+	DepthTarget,
+};
+
+/// Pipeline-surface subresource a compute pass samples or stores into.
+struct BlueprintComputeImage
+{
+	PipelineSurfaceId surface = PipelineSurfaceId::Count;
+	uint32_t arrayLayer = 0;
+	uint32_t mipLevel = 0;
+	/// Bind the Previous slot of a PingPong surface (frame N-1 contents).
+	bool history = false;
+};
+
+/// Graphics-pass sample of a PingPong surface's Previous slot. There is no in-graph producer:
+/// the previous frame wrote it.
+struct BlueprintHistoryRead
+{
+	PipelineSurfaceId surface = PipelineSurfaceId::Count;
+	uint32_t arrayLayer = 0;
 };
 
 /// <summary>
@@ -136,7 +162,10 @@ struct BlueprintPass
 {
 	/// Stable pass identity; used to look up `RecordFuncTable` entries.
 	PassId id = PassId::Count;
+	PassKind kind = PassKind::Graphics;
 	std::string debugName;
+	std::vector<BlueprintComputeImage> sampledInputs;
+	std::vector<BlueprintComputeImage> storageImages;
 	std::vector<BlueprintAttachment> colorAttachments;
 	optional<BlueprintAttachment> depthAttachment;
 	optional<BlueprintAttachment> resolveAttachment;
@@ -145,6 +174,9 @@ struct BlueprintPass
 	uint32_t viewportCascadeIndex = 0;
 	/// Producer passes this pass reads from (compile-time topology edges).
 	std::vector<BlueprintReadEdge> reads;
+	/// Graphics-only samples of a PingPong surface's Previous slot. Appended after `reads`
+	/// when the pass is materialized.
+	std::vector<BlueprintHistoryRead> historyReads;
 };
 
 /// <summary>
@@ -167,6 +199,8 @@ public:
 	}
 	/// Hash of pass ids, attachment layout, reads, and viewport rules (not dimensions).
 	uint64_t topologyHash() const;
+	/// True when any pass samples a Previous slot. Cached graphs then keep one variant per phase.
+	bool usesHistory() const { return _usesHistory; }
 
 	/// Build the standard topology for a screen kind / feature set (see frame_blueprint.cpp).
 	static PassGraphTopologyBlueprint fromSnapshot(const struct RenderTopologySnapshot& snapshot);
@@ -175,6 +209,7 @@ private:
 	friend class BlueprintBuilder;
 	std::vector<BlueprintPass> _passes;
 	std::bitset<static_cast<size_t>(PassId::Count)> _passPresence;
+	bool _usesHistory = false;
 };
 
 /// Human-readable dump of pass order, attachments, and read edges (debug logging).
@@ -195,6 +230,14 @@ class BlueprintBuilder
 public:
 	/// Start a new pass; subsequent calls append to this pass until the next `beginPass`.
 	BlueprintBuilder& beginPass(PassId id, std::string debugName);
+	/// Start a compute pass. It has no color, depth, or resolve attachments.
+	BlueprintBuilder& beginComputePass(PassId id, std::string debugName);
+	BlueprintBuilder& readSampled(PipelineSurfaceId surface, uint32_t arrayLayer = 0, uint32_t mipLevel = 0);
+	/// Sample last frame's contents of a PingPong surface.
+	/// Compute: appends a sampled input. Graphics: appends a read after this pass's readFrom edges.
+	/// A writer of the surface's Current slot must exist in the same blueprint.
+	BlueprintBuilder& readHistory(PipelineSurfaceId surface, uint32_t arrayLayer = 0);
+	BlueprintBuilder& useStorageImage(PipelineSurfaceId surface, uint32_t arrayLayer = 0, uint32_t mipLevel = 0);
 	/// Add a color attachment bound to a pipeline surface.
 	BlueprintBuilder& color(PipelineSurfaceId surface, AttachmentLoadOp load, AttachmentStoreOp store,
 		ClearValue clear = ClearValue::colorClear());
@@ -210,6 +253,10 @@ public:
 	/// Declare that the current pass reads an output from a prior pass (by `PassId`).
 	BlueprintBuilder& readFrom(PassId producer, AttachmentRole role = AttachmentRole::PrimaryColor,
 		uint32_t attachmentIndex = 0);
+	/// Declare that the current pass reads what `surface` holds from an earlier frame. No pass of the graph may
+	/// write `surface`. Whether it still holds what was written is the caller's to know
+	/// (`context::pipelineSurfaceGeneration`).
+	BlueprintBuilder& readEarlierFrame(PipelineSurfaceId surface);
 
 	/// Finish building; invalidates the builder's current-pass cursor.
 	PassGraphTopologyBlueprint build();
@@ -221,7 +268,7 @@ private:
 
 /// Append the standard offscreen scene pass (MSAA or single-sample) to `builder`.
 void addScenePassToBuilder(BlueprintBuilder& builder, PassId id, bool sceneMsaa,
-	uint32_t numShadowCascades);
+	uint32_t numShadowCascades, bool readContactShadows = false);
 /// Append the forward transparent pass after opaque post-effects.
 void addSceneTransparentPassToBuilder(BlueprintBuilder& builder, PipelineSurfaceId incomingColor,
 	uint32_t numShadowCascades);

@@ -56,6 +56,20 @@ void gridResetIfDirty(GameWorld& world);
 /// one reset and the next, so a zero here means no query this update can return a person.
 unsigned gridLivePersonCount();
 
+/// Whether aiBestNearestTarget()'s grid scan for `player` around (x, y) within `radius` can find no candidate.
+/// The scan's candidates are droids and structures of players not allied with `player`, and allied ones
+/// (`player`'s own included) holding a target, plus features if the droid may shoot them in frustration
+/// (the caller checks that). gridReset() records, per owner and per 4x4-tile cell, where it put objects and
+/// where they hold a target. The records may cover more than the grid holds, never less, and are not saved.
+bool gridNoTargetCandidates(unsigned player, int32_t x, int32_t y, uint32_t radius);
+
+/// Record that `psObj` (a droid or structure) now holds a target in its first weapon slot. Called by
+/// setDroidActionTarget() and setStructureTarget(). Nothing to do for an object not in the grid.
+void gridNoteTargeting(const BASE_OBJECT *psObj);
+
+/// Record that `psObj` (a droid or structure in the grid) changed owner in place, for gridNoTargetCandidates().
+void gridNoteOwnerChange(const BASE_OBJECT *psObj);
+
 /// A query's results, held in a pooled buffer for the handle's lifetime. Handles are strictly LIFO, so a
 /// query made from inside a loop over another query's results has a buffer of its own and neither one
 /// disturbs the other.
@@ -90,6 +104,8 @@ private:
 	friend GridQuery gridStartIterateDroidsByPlayer(int32_t x, int32_t y, uint32_t radius, int player);
 	friend GridQuery gridStartIterateRepairCandidates(int32_t x, int32_t y, uint32_t radius, int player);
 	friend GridQuery gridStartIterateUnseen(int32_t x, int32_t y, uint32_t radius, int player);
+	friend GridQuery gridStartIterateWithKeys(int32_t x, int32_t y, uint32_t radius);
+	friend GridQuery gridSubQuery(const GridQuery &parent, int32_t x, int32_t y, uint32_t radius);
 };
 
 /// Find all objects within radius.
@@ -107,5 +123,20 @@ GridQuery gridStartIterateRepairCandidates(int32_t x, int32_t y, uint32_t radius
 // Used for visibility.
 /// Find all objects within radius where !object->died && object->seenThisTick[player] != 255.
 GridQuery gridStartIterateUnseen(int32_t x, int32_t y, uint32_t radius, int player);
+
+/// As gridStartIterate(), with the same results in the same order, keeping each result's grid key for
+/// gridSubQuery().
+GridQuery gridStartIterateWithKeys(int32_t x, int32_t y, uint32_t radius);
+
+/// The subset of `parent` that gridStartIterate(x, y, radius) would return, taken from the parent's results
+/// instead of the grid. The parent must come from gridStartIterateWithKeys() and cover the smaller query
+/// (same centre, radius no larger than the parent's).
+///
+/// A grid query selects by the position each object had at gridReset() (its stored key) falling in the square
+/// of the radius, then by its live position being within the radius. Both tests are applied here, so the set
+/// is the direct query's, provided no object has moved or died since the parent was taken.
+/// NOTE: The order is the parent's, which isn't part of the contract. Use this only for a consumer whose result
+/// doesn't depend on iteration order.
+GridQuery gridSubQuery(const GridQuery &parent, int32_t x, int32_t y, uint32_t radius);
 
 #endif // __INCLUDED_SRC_MAPGRID_H__

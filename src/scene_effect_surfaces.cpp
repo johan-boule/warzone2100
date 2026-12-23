@@ -34,6 +34,9 @@
 #include "display3d.h"
 #include "ssao.h"
 #include "ssr.h"
+#include "contact_shadows.h"
+#include "titleui/menuscene/menuscene.h"
+#include "titleui/menuscene/menuscene_handoff.h"
 
 #include "lib/framework/frame.h"
 #include "lib/ivis_opengl/gfx_api.h"
@@ -43,6 +46,7 @@ bool applySceneEffectSurfaces()
 {
 	const ssao::SsaoSettings ssaoSettings = ssao::activeSettings();
 	const ssr::SsrSettings ssrSettings = ssr::activeSettings();
+	const contact_shadows::ContactShadowSettings contactSettings = contact_shadows::activeSettings();
 	gfx_api::SceneEffectSurfaces cfg;
 	cfg.ssao = ssaoSettings.enabled;
 	cfg.ssaoResolution = {ssaoSettings.generateDivisor, ssaoSettings.blurDivisor};
@@ -51,13 +55,29 @@ bool applySceneEffectSurfaces()
 	cfg.fog = pie_GetFogEnabled();
 	cfg.rangeRings = rangeOnScreen;
 	cfg.bloom = bloom_pass::intensity() > 0.f;
+	cfg.menuBlur = menuScene_WantsBlurSurfaces();
+	cfg.menuShadowAtlasSize = menuScene_ShadowAtlasSize();
+	cfg.menuDof = menuScene_WantsDof();
+	cfg.menuHaze = menuScene_WantsHaze();
+	cfg.menuFloorShadow = menuScene_WantsFloorShadow();
+	cfg.menuLensFx = menuScene_WantsLensFx();
+	cfg.menuDetail = menuScene_WantsDetail();
+	cfg.menuAccum = menuScene_WantsAccumulation();
+	cfg.menuReflection = menuScene_WantsGlossyFloor();
+	cfg.menuSmaa = menuScene_WantsAntiAliasing();
+	cfg.menuHandoffWidth = menuScene_HandoffWidth();
+	cfg.menuHandoffHeight = menuScene_HandoffHeight();
 	pie_SetAdditiveCoreBoost(bloom_pass::additiveCoreBoost());
+	cfg.contactShadows = contactSettings.enabled;
+	cfg.contactShadowsResolution = {contactSettings.generateDivisor, contactSettings.blurDivisor};
 	if (!gfx_api::context::get().setSceneEffectSurfaces(cfg))
 	{
-		debug(LOG_ERROR, "Failed to sync pipeline surfaces after scene-effect config change (ssao=%d ssr=%d fog=%d rangeRings=%d)",
+		debug(LOG_ERROR, "Failed to sync pipeline surfaces after scene-effect config change (ssao=%d ssr=%d fog=%d rangeRings=%d contactShadows=%d)",
 			static_cast<int>(cfg.ssao), static_cast<int>(cfg.ssr),
-			static_cast<int>(cfg.fog), static_cast<int>(cfg.rangeRings));
+			static_cast<int>(cfg.fog), static_cast<int>(cfg.rangeRings),
+			static_cast<int>(cfg.contactShadows));
 		return false;
 	}
+	contact_shadows::syncLightingConstant();
 	return true;
 }

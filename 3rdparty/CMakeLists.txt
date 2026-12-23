@@ -20,6 +20,12 @@ endif()
 add_subdirectory(launchinfo EXCLUDE_FROM_ALL)
 set_property(TARGET launchinfo PROPERTY FOLDER "3rdparty")
 
+set(FASTFLOAT_INSTALL OFF CACHE BOOL "Enable install" FORCE)
+add_subdirectory(fast_float EXCLUDE_FROM_ALL)
+get_target_property(_fast_float_includes fast_float INTERFACE_INCLUDE_DIRECTORIES)
+set_target_properties(fast_float PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_fast_float_includes}")
+set_property(TARGET fast_float PROPERTY FOLDER "3rdparty")
+
 SET(FMT_INSTALL OFF CACHE BOOL "Generate the install target" FORCE)
 SET(FMT_SYSTEM_HEADERS ON CACHE BOOL "Expose headers with marking them as system." FORCE)
 add_subdirectory(fmt EXCLUDE_FROM_ALL)
@@ -43,6 +49,10 @@ target_compile_definitions(inih PRIVATE
 	"-DINI_INITIAL_ALLOC=1024"
 )
 
+# mldsa-native (ML-DSA-65), built by mldsa-native-wz
+add_subdirectory(mldsa-native-wz EXCLUDE_FROM_ALL)
+set_property(TARGET mldsa-native PROPERTY FOLDER "3rdparty")
+
 # re2
 SET(RE2_BUILD_TESTING OFF CACHE BOOL "enable testing for RE2" FORCE)
 add_subdirectory(re2 EXCLUDE_FROM_ALL)
@@ -54,8 +64,10 @@ set_property(TARGET re2 PROPERTY XCODE_ATTRIBUTE_GCC_WARN_ABOUT_MISSING_FIELD_IN
 set_property(TARGET re2 PROPERTY XCODE_ATTRIBUTE_GCC_WARN_SHADOW NO)	# -Wshadow
 set_property(TARGET re2 PROPERTY XCODE_ATTRIBUTE_WARNING_CFLAGS "-Wno-missing-field-initializers -Wno-shadow")
 
+SET(EMBEDDEDJSONSIGNATURE_VERIFY_ONLY ON CACHE BOOL "Leave out signing (no ML-DSA key generation, signing or randomness)" FORCE)
 add_subdirectory(EmbeddedJSONSignature EXCLUDE_FROM_ALL)
 set_property(TARGET EmbeddedJSONSignature PROPERTY FOLDER "3rdparty")
+set_property(TARGET EmbeddedJSONSignature_mldsa PROPERTY FOLDER "3rdparty")
 
 if(ENABLE_DISCORD)
 	add_subdirectory(discord-rpc EXCLUDE_FROM_ALL)
@@ -107,6 +119,101 @@ add_subdirectory(optional-lite EXCLUDE_FROM_ALL)
 
 add_subdirectory(quickjs-wz EXCLUDE_FROM_ALL)
 set_property(TARGET qjs PROPERTY FOLDER "3rdparty")
+
+# ThorVG (vector images, lib/ivis_opengl/vectorimage.cpp): only the CPU raster engine and the SVG loader (plus the raw
+# image loader, which the core always uses), without threads, file access, logging, SIMD or partial rendering
+set(THORVG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thorvg")
+set(THORVG_SOURCES
+	thorvg/src/common/tvgCompressor.cpp
+	thorvg/src/common/tvgMath.cpp
+	thorvg/src/common/tvgStr.cpp
+	thorvg/src/renderer/tvgAccessor.cpp
+	thorvg/src/renderer/tvgAnimation.cpp
+	thorvg/src/renderer/tvgCanvas.cpp
+	thorvg/src/renderer/tvgFill.cpp
+	thorvg/src/renderer/tvgInitializer.cpp
+	thorvg/src/renderer/tvgLoaderMgr.cpp
+	thorvg/src/renderer/tvgPaint.cpp
+	thorvg/src/renderer/tvgPicture.cpp
+	thorvg/src/renderer/tvgRender.cpp
+	thorvg/src/renderer/tvgSaver.cpp
+	thorvg/src/renderer/tvgScene.cpp
+	thorvg/src/renderer/tvgShape.cpp
+	thorvg/src/renderer/tvgTaskScheduler.cpp
+	thorvg/src/renderer/tvgText.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwBlendOp.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwFill.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwImage.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwMemPool.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwPostEffect.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwRaster.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwRasterCore.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwRenderer.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwRle.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwShape.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwStroke.cpp
+	thorvg/src/renderer/cpu_engine/tvgSwUtil.cpp
+	thorvg/src/loaders/raw/tvgRawLoader.cpp
+	thorvg/src/loaders/svg/tvgSvgBuilder.cpp
+	thorvg/src/loaders/svg/tvgSvgCssStyle.cpp
+	thorvg/src/loaders/svg/tvgSvgLoader.cpp
+	thorvg/src/loaders/svg/tvgSvgPath.cpp
+	thorvg/src/loaders/svg/tvgSvgUtil.cpp
+	thorvg/src/loaders/svg/tvgXmlParser.cpp
+)
+# (ThorVG's meson build generates config.h from its options)
+set(THORVG_CONFIG_DIR "${CMAKE_CURRENT_BINARY_DIR}/thorvg-config")
+file(WRITE "${THORVG_CONFIG_DIR}/config.h.in"
+	"#define THORVG_VERSION_STRING \"1.1.3\"\n"
+	"#define THORVG_CPU_ENGINE_SUPPORT 1\n"
+	"#define THORVG_SVG_LOADER_SUPPORT 1\n"
+)
+configure_file("${THORVG_CONFIG_DIR}/config.h.in" "${THORVG_CONFIG_DIR}/config.h" COPYONLY)
+# tvgInitializer.cpp defines the global operator new, new[], delete and delete[] (as tvg::malloc and tvg::free),
+# which replaces them for the whole game, and makes a failed new return null instead of throwing.
+# It's built from a copy without them.
+set(THORVG_INITIALIZER "${THORVG_DIR}/src/renderer/tvgInitializer.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${THORVG_INITIALIZER}")
+file(READ "${THORVG_INITIALIZER}" _thorvg_initializer)
+string(FIND "${_thorvg_initializer}" "void* operator new(std::size_t size)" _thorvg_operators_at)
+if(_thorvg_operators_at EQUAL -1)
+	message(FATAL_ERROR "No global operator new to leave out of ${THORVG_INITIALIZER}")
+endif()
+string(SUBSTRING "${_thorvg_initializer}" ${_thorvg_operators_at} -1 _thorvg_operators)
+string(SUBSTRING "${_thorvg_initializer}" 0 ${_thorvg_operators_at} _thorvg_initializer)
+# Only the four operators may follow, so that nothing else is left out
+string(REGEX REPLACE "[ \t\r\n]" "" _thorvg_operators "${_thorvg_operators}")
+if(NOT _thorvg_operators STREQUAL "void*operatornew(std::size_tsize){returntvg::malloc(size);}voidoperatordelete(void*ptr)noexcept{tvg::free(ptr);}void*operatornew[](std::size_tsize){returntvg::malloc(size);}voidoperatordelete[](void*ptr)noexcept{tvg::free(ptr);}")
+	message(FATAL_ERROR "${THORVG_INITIALIZER} doesn't end with the four global operators, as in ThorVG 1.1.3")
+endif()
+set(THORVG_INITIALIZER_COPY "${THORVG_CONFIG_DIR}/tvgInitializer.cpp")
+set(_thorvg_initializer_copied "")
+if(EXISTS "${THORVG_INITIALIZER_COPY}")
+	file(READ "${THORVG_INITIALIZER_COPY}" _thorvg_initializer_copied)
+endif()
+if(NOT _thorvg_initializer_copied STREQUAL _thorvg_initializer)
+	file(WRITE "${THORVG_INITIALIZER_COPY}" "${_thorvg_initializer}")
+endif()
+list(REMOVE_ITEM THORVG_SOURCES thorvg/src/renderer/tvgInitializer.cpp)
+list(APPEND THORVG_SOURCES "${THORVG_INITIALIZER_COPY}")
+add_library(thorvg STATIC ${THORVG_SOURCES})
+set_property(TARGET thorvg PROPERTY FOLDER "3rdparty")
+target_include_directories(thorvg BEFORE PRIVATE
+	"${THORVG_CONFIG_DIR}"
+	"${THORVG_DIR}/src/common"
+	"${THORVG_DIR}/src/renderer"
+	"${THORVG_DIR}/src/renderer/cpu_engine"
+	"${THORVG_DIR}/src/loaders/raw"
+	"${THORVG_DIR}/src/loaders/svg"
+)
+target_include_directories(thorvg SYSTEM PUBLIC "${THORVG_DIR}/inc")
+target_compile_definitions(thorvg PUBLIC "TVG_STATIC")
+if(WIN32)
+	target_compile_definitions(thorvg PRIVATE "NOMINMAX" "WIN32_LEAN_AND_MEAN")
+endif()
+if(NOT MSVC)
+	target_compile_options(thorvg PRIVATE "-Wno-unknown-pragmas")
+endif()
 
 
 if (WZ_ENABLE_BASIS_UNIVERSAL AND NOT WZ_CI_DISABLE_BASIS_COMPRESS_TEXTURES)

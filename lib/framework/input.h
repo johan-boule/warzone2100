@@ -165,7 +165,8 @@ enum MOUSE_KEY_CODE
 
 struct MousePress
 {
-	enum Action {None, Press, Release};
+	/// Cancel ends a press without a release: nothing may treat it as a click or the end of a drag
+	enum Action {None, Press, Release, Cancel};
 
 	MousePress(Action action = None, MOUSE_KEY_CODE key = MOUSE_END) : action(action), key(key), pos(0,0) {}
 	bool empty() const
@@ -207,6 +208,10 @@ uint16_t mouseX() WZ_DECL_PURE;
 uint16_t mouseY() WZ_DECL_PURE;
 
 Vector2i const& getMouseWheelSpeed();
+/// This frame's wheel movement, unrounded
+Vector2f const& getMouseWheelSpeedPrecise();
+/// Whether this frame's wheel movement had a fractional part (ex. a trackpad)
+bool mouseWheelIsPrecise();
 
 /// Returns true iff the mouse is on the window.
 bool wzMouseInWindow();
@@ -234,17 +239,6 @@ WZ_DECL_NONNULL(2, 3) bool mouseDrag(MOUSE_KEY_CODE code, UDWORD *px, UDWORD *py
 
 void setMouseWarp(bool value);
 bool getMouseWarp();
-
-/** Returns a float if pinch gesture is in progress */
-optional<float> consumePinchGestureScaleUpdate();
-
-/** Returns a pair of floats if a pan gesture is in progress */
-struct PanGestureDeltaScreenPts
-{
-	float deltaX;
-	float deltaY;
-};
-optional<PanGestureDeltaScreenPts> consumePanGestureDeltaUpdate();
 
 /* The input buffer can contain normal character codes and these control codes */
 #define INPBUF_LEFT		KEY_LEFTARROW
@@ -295,6 +289,34 @@ void inputInjectPaste();
 uint32_t inputPhysicalKeyPressCount();
 /** Whether the most recent pointer input came from a touchscreen. */
 bool inputLastPointerInputWasTouch();
+/** Whether the mouse took the pointer over from touch since the last frame. */
+bool inputMouseTookOverPointer();
+/** Whether the most recent pointer input came from a pen. */
+bool inputLastPointerInputWasPen();
+/** Whether a pen's eraser touched the screen this frame. */
+bool inputPenEraserPressed();
+
+/** A pen tip holding the left button. */
+struct PenTipPress
+{
+	Vector2i pos = Vector2i(0, 0);	///< where the tip touched down
+	uint32_t heldMs = 0;			///< since touching down
+	float travel = 0.f;				///< the furthest the pointer moved from pos
+};
+/** The pen tip's left press, while it lasts. */
+optional<PenTipPress> inputPenTipPress();
+/** Cancels the pen tip's left press: lifting the tip then releases nothing. */
+void inputPenCancelTipPress();
+
+enum class InputSource : uint8_t
+{
+	KeyboardMouse,
+	Touch,
+	Gamepad,
+};
+/** The input source that drives the pointer: the gamepad while it's the active input, otherwise touch or the
+ * mouse, whichever moved the pointer last. Keyboard input doesn't change it. */
+InputSource inputActiveSource();
 /** Whether a physical keyboard seems to be connected. */
 bool inputHasPhysicalKeyboard();
 /** The character a key types in the current OS keyboard layout, or 0 for none.

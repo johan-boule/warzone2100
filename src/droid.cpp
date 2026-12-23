@@ -23,6 +23,8 @@
  * Droid method functions.
  *
  */
+#include <algorithm>
+
 #include "lib/framework/frame.h"
 #include "lib/framework/gamepad_input.h"
 #include "lib/framework/math_ext.h"
@@ -43,6 +45,7 @@
 #include "visibility.h"
 #include "map.h"
 #include "droid.h"
+#include "wrappers.h"  // headlessGameMode
 #include "hci.h"
 #include "power.h"
 #include "effects.h"
@@ -76,9 +79,12 @@
 #include "research.h"
 #include "combat.h"
 #include "template.h"
+#include "mapgrid.h"
 #include "qtscript.h"
 #include "campaigninfo.h"
 #include "perfcounters.h"
+
+#include <algorithm>
 
 #define DEFAULT_RECOIL_TIME	(GAME_TICKS_PER_SEC/4)
 #define	DROID_DAMAGE_SPREAD	(16 - rand()%32)
@@ -163,6 +169,35 @@ static void droidBodyUpgrade(DROID *psDroid)
 			}
 		}
 	}
+}
+
+unsigned droidRescaleBodyToUpgrades(DROID *psDroid)
+{
+	unsigned changed = 0;
+	const UDWORD newMax = calcDroidBaseBody(psDroid);
+	const UDWORD oldMax = psDroid->originalBody;
+	if (newMax != oldMax && oldMax > 0)
+	{
+		const uint64_t body = static_cast<uint64_t>(psDroid->body) * newMax / oldMax;
+		psDroid->originalBody = newMax;
+		psDroid->body = static_cast<UDWORD>(std::clamp<uint64_t>(body, psDroid->body > 0 ? 1 : 0, newMax));
+		++changed;
+	}
+	if (psDroid->isTransporter() && psDroid->psGroup != nullptr)
+	{
+		for (DROID *psCurr : psDroid->psGroup->psList)
+		{
+			if (psCurr != psDroid)
+			{
+				changed += droidRescaleBodyToUpgrades(psCurr);
+			}
+		}
+	}
+	if (changed > 0)
+	{
+		psDroid->flags.set(OBJECT_FLAG_DIRTY, false); // drop research's pending +1 (droidBodyUpgrade, cargo included)
+	}
+	return changed;
 }
 
 // initialise droid module
@@ -470,7 +505,7 @@ DROID::~DROID()
 				}
 				// This will cause each droid to self-remove from `psGroup->psList`.
 				auto it = droidContainer.find(*psCurr);
-				ASSERT(it != droidContainer.end(), "Droid not found in the global container!");
+				ASSERT_OR_RETURN(IterationResult::CONTINUE_ITERATION, it != droidContainer.end(), "Droid not found in the global container!");
 				droidContainer.erase(it);
 				return IterationResult::CONTINUE_ITERATION;
 			});
@@ -844,13 +879,17 @@ bool droidRemove(DROID *psDroid, PerPlayerDroidLists& pList)
 	return true;
 }
 
-void _syncDebugDroid(const char *function, DROID const *psDroid, char ch)
+/// The values a droid's sync debug entry carries, ch first. See syncDebugDroidFormat.
+static constexpr size_t DROID_SYNC_VALUES = 35;
+static const char *const syncDebugDroidFormat = "%c droid%d = p%d;pos(%d,%d,%d),rot(%d,%d,%d),order%d(%d,%d)^%d,action%d,secondaryOrder%X,body%d,sMove(status%d,speed%d,moveDir%d,path%d/%d,src(%d,%d),target(%d,%d),destination(%d,%d),bump(%d,%d,%d,%d,(%d,%d),%d)),exp%u";
+
+static void syncDebugDroidValues(DROID const *psDroid, char ch, int (&list)[DROID_SYNC_VALUES])
 {
 	if (psDroid->type != OBJ_DROID) {
 		ASSERT(false, "%c Broken psDroid->type %u!", ch, psDroid->type);
 		syncDebug("Broken psDroid->type %u!", psDroid->type);
 	}
-	int list[] =
+	int values[] =
 	{
 		ch,
 
@@ -870,7 +909,15 @@ void _syncDebugDroid(const char *function, DROID const *psDroid, char ch)
 		psDroid->sMove.bumpDir, (int)psDroid->sMove.bumpTime, (int)psDroid->sMove.lastBump, (int)psDroid->sMove.pauseTime, psDroid->sMove.bumpPos.x, psDroid->sMove.bumpPos.y, (int)psDroid->sMove.shuffleStart,
 		(int)psDroid->experience,
 	};
-	_syncDebugIntList(function, "%c droid%d = p%d;pos(%d,%d,%d),rot(%d,%d,%d),order%d(%d,%d)^%d,action%d,secondaryOrder%X,body%d,sMove(status%d,speed%d,moveDir%d,path%d/%d,src(%d,%d),target(%d,%d),destination(%d,%d),bump(%d,%d,%d,%d,(%d,%d),%d)),exp%u", list, ARRAY_SIZE(list));
+	static_assert(ARRAY_SIZE(values) == DROID_SYNC_VALUES, "DROID_SYNC_VALUES is out of step with the entry's values");
+	std::copy(std::begin(values), std::end(values), std::begin(list));
+}
+
+void _syncDebugDroid(const char *function, DROID const *psDroid, char ch)
+{
+	int list[DROID_SYNC_VALUES];
+	syncDebugDroidValues(psDroid, ch, list);
+	_syncDebugIntList(function, syncDebugDroidFormat, list, DROID_SYNC_VALUES);
 }
 
 /* The main update routine for all droids */
@@ -895,7 +942,9 @@ void droidUpdate(DROID *psDroid)
 	}
 #endif
 
-	syncDebugDroid(psDroid, '<');
+	int syncBefore[DROID_SYNC_VALUES];
+	syncDebugDroidValues(psDroid, '<', syncBefore);
+	_syncDebugIntList(__FUNCTION__, syncDebugDroidFormat, syncBefore, DROID_SYNC_VALUES);
 
 	if (psDroid->flags.test(OBJECT_FLAG_DIRTY))
 	{
@@ -951,7 +1000,14 @@ void droidUpdate(DROID *psDroid)
 	// update the action of the droid
 	actionUpdateDroid(psDroid);
 
-	syncDebugDroid(psDroid, 'M');
+	// The mid-update entry only when the ai, order or action update changed something the entry carries.
+	// Its absence says the move update below made whatever difference the '>' entry shows.
+	int syncMid[DROID_SYNC_VALUES];
+	syncDebugDroidValues(psDroid, 'M', syncMid);
+	if (!std::equal(syncMid + 1, syncMid + DROID_SYNC_VALUES, syncBefore + 1))
+	{
+		_syncDebugIntList(__FUNCTION__, syncDebugDroidFormat, syncMid, DROID_SYNC_VALUES);
+	}
 
 	// update the move system
 	moveUpdateDroid(psDroid);
@@ -1042,7 +1098,11 @@ void droidUpdate(DROID *psDroid)
 		return;
 	}
 
-	calcDroidIllumination(psDroid);
+	// DROID::illumination is read only by the renderer.
+	if (!headlessGameMode())
+	{
+		calcDroidIllumination(psDroid);
+	}
 
 	// Check the resistance level of the droid
 	if ((psDroid->id + gameTime) / 833 != (psDroid->id + gameTime - deltaGameTime) / 833)
@@ -3133,7 +3193,7 @@ bool isTransporter(DROID_TEMPLATE const *psTemplate)
 
 bool DROID::isFlightBasedTransporter() const
 {
-	return getPropulsionStats()->propulsionType == PROPULSION_TYPE_LIFT && isTransporter();
+	return isTransporter() && getPropulsionStats()->propulsionType == PROPULSION_TYPE_LIFT;
 }
 
 //access functions for vtols
@@ -3804,6 +3864,7 @@ DROID *giftSingleDroid(DROID *psD, UDWORD to, bool electronic, Vector2i pos)
 	if (droidRemove(psD, gameWorld.objects.droids))
 	{
 		psD->player	= to;
+		gridNoteOwnerChange(psD);  // still in the grid, now under its new owner
 
 		addDroid(psD, gameWorld.objects.droids);
 		adjustDroidCount(psD, 1);

@@ -26,6 +26,7 @@
 #include <glm/fwd.hpp>
 #include "lib/ivis_opengl/pietypes.h"
 #include "lib/ivis_opengl/gfx_api.h"
+#include "lib/ivis_opengl/scene_lighting_inputs.h"
 #include <wzmaplib/terrain_type.h>
 #include "terrain_defs.h"
 #include "lib/framework/loading_task_fwd.h"
@@ -66,11 +67,23 @@ void drawWaterDepthNormalPrepass(const glm::mat4& projection, const glm::mat4& v
 /// Water surface depth alone, for a prepass with no normals attachment (PrepassNeed::Normals absent).
 void drawWaterDepthOnlyPrepass(const glm::mat4& projection, const glm::mat4& view);
 void drawTerrain(const glm::mat4 &mvp, const glm::mat4& viewMatrix, const Vector3f &cameraPos, const Vector3f &sunPos,
-	const ShadowCascadesInfo& shadowMVPMatrix, gfx_api::abstract_texture* shadowMap,
+	const ShadowCascadesInfo& shadowMVPMatrix, const gfx_api::SceneLightingInputs& lighting,
 	const gfx_api::frame_uniform_block_ref<gfx_api::PointLightsUniforms>& pointLights);
 void drawWater(const glm::mat4 &ModelViewProjection, const glm::mat4& viewMatrix, const Vector3f &cameraPos, const Vector3f &sunPos,
-	const ShadowCascadesInfo& shadowCascades, gfx_api::abstract_texture* shadowMap,
+	const ShadowCascadesInfo& shadowCascades, const gfx_api::SceneLightingInputs& lighting,
 	const gfx_api::frame_uniform_block_ref<gfx_api::PointLightsUniforms>& pointLights);
+
+// The pipelines the terrain and water draws bind with the current options (to build them ahead: see
+// lib/ivis_opengl/render_graph/pipeline_prewarm.h)
+/// - drawTerrainDepthOnly (a shadow cascade)
+void terrain_DeclareShadowPipelines(std::vector<void (*)()>& out);
+/// - the scene prepass: drawTerrainDepthNormalPrepass and drawWaterDepthNormalPrepass (`normals`), or the depth-only ones
+void terrain_DeclarePrepassPipelines(bool normals, bool writeSsrWaterNormals, std::vector<void (*)()>& out);
+/// - drawTerrain, then drawWater (the scene pass)
+void terrain_DeclareScenePipelines(std::vector<void (*)()>& out);
+/// What these declarations go by (the shader quality, the mesh strategy, the water's normal map): when it changes, so
+/// may the pipelines
+uint32_t terrain_PipelineVariant();
 
 gfx_api::texture* getTerrainLightmapTexture();
 const glm::mat4& getModelUVLightmapMatrix();

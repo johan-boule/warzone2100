@@ -86,6 +86,7 @@
 
 #include "random.h"
 #include "perfcounters.h"
+#include "hud/hudbuildcategories.h"
 #include "3rdparty/gsl_finally.h"
 #include <functional>
 #include <unordered_map>
@@ -247,6 +248,22 @@ void structureApplyGateStateBlocking(STRUCTURE *psStructure, WorldMapState& mapS
 	{
 		auxStructureClosedGate(psStructure, mapState);
 	}
+}
+
+bool structureRearmPadBlocking(const STRUCTURE *psStructure, const WorldMapState& mapState)
+{
+	if (psStructure->pStructureType->type != REF_REARM_PAD || !mapState.tiles || !mapState.auxMap[0])
+	{
+		return false;
+	}
+	// The pad sets AUXBITS_BLOCKING on all its tiles for every player, and nothing else sets it there
+	const StructureBounds b = getStructureBounds(psStructure);
+	return (auxTile(mapState, b.map.x, b.map.y, 0) & AUXBITS_BLOCKING) != 0;
+}
+
+void structureApplyRearmPadBlocking(STRUCTURE *psStructure, WorldMapState& mapState)
+{
+	auxStructureBlocking(psStructure, mapState);  // as the pad's update sets it
 }
 
 bool IsStatExpansionModule(const STRUCTURE_STATS *psStats)
@@ -594,6 +611,10 @@ bool loadStructureStats(WzConfig &ini)
 			continue;
 		}
 		psStats->type = structType[type];
+		if (ini.contains("buildCategory"))
+		{
+			hudSetStructureBuildCategory(psStats->id.toUtf8(), ini.value("buildCategory").toWzString().toUtf8());
+		}
 
 		// save indexes of special structures for futher use
 		initModuleStats(statWriteIdx, psStats->type);  // This function looks like a hack. But slightly less hacky than before.
@@ -891,6 +912,7 @@ bool structureStatsShutDown()
 {
 	packFavoriteStructs();
 	releaseStructureStats(numStructureStats);
+	hudResetBuildCategories();
 	return true;
 }
 
@@ -984,6 +1006,11 @@ void structureBuild(GameWorld& world, STRUCTURE *psStruct, DROID *psDroid, int b
 	{
 		for (unsigned player = 0; player < MAX_PLAYERS; player++)
 		{
+			// Only an enemy droid can block the site, and each list holds only its own player's droids.
+			if (aiCheckAlliances(psStruct->player, player))
+			{
+				continue;
+			}
 			for (const DROID *psCurr : world.objects.droids[player])
 			{
 				// An enemy droid is blocking it
@@ -3286,14 +3313,18 @@ static void aiUpdateStructure(STRUCTURE *psStructure, GameWorld& world)
 	/* See if there is an enemy to attack */
 	if (psStructure->numWeaps > 0)
 	{
-		//structures always update their targets
+		// A slot holding a target chooses again every tick. A slot without one found nothing the last time it
+		// looked, or its target died since, and looks again when IS_TIME_TO_CHECK_FOR_NEW_TARGET(), as droids do.
+		// That reads only the structure's id and gameTime, so it needs no saved state.
+		const bool lookForNewTarget = IS_TIME_TO_CHECK_FOR_NEW_TARGET(psStructure);
 		for (UDWORD i = 0; i < psStructure->numWeaps; i++)
 		{
 			bDirect = proj_Direct(psStructure->getWeaponStats(i));
 			if (psStructure->asWeaps[i].nStat > 0 &&
 			    psStructure->getWeaponStats(i)->weaponSubClass != WSC_LAS_SAT)
 			{
-				if (aiChooseTarget(psStructure, &psChosenObjs[i], i, true, &tmpOrigin))
+				if ((psStructure->psTarget[i] != nullptr || lookForNewTarget)
+				    && aiChooseTarget(psStructure, &psChosenObjs[i], i, true, &tmpOrigin))
 				{
 					objTrace(psStructure->id, "Weapon %d is targeting %d at (%d, %d)", i, psChosenObjs[i]->id,
 					         psChosenObjs[i]->pos.x, psChosenObjs[i]->pos.y);
@@ -3810,12 +3841,15 @@ static float CalcStructureSmokeInterval(float damage)
 	return static_cast<float>((((1. - damage) + 0.1) * 10) * STRUCTURE_DAMAGE_SCALING);
 }
 
-void _syncDebugStructure(const char *function, STRUCTURE const *psStruct, char ch)
+/// The values a structure's sync debug entry carries, ch first. See syncDebugStructureFormat.
+static constexpr size_t STRUCTURE_SYNC_VALUES = 12;
+static const char *const syncDebugStructureFormat = "%c structure%d = p%d;pos(%d,%d,%d),status%d,type%d,%c%.0d,bld%d,body%d";
+
+static void syncDebugStructureValues(STRUCTURE const *psStruct, char ch, int (&list)[STRUCTURE_SYNC_VALUES])
 {
 	if (psStruct->type != OBJ_STRUCTURE) {
 		ASSERT(false, "%c Broken psStruct->type %u!", ch, psStruct->type);
 		syncDebug("Broken psStruct->type %u!", psStruct->type);
-		return;
 	}
 	int ref = 0;
 	int refChr = ' ';
@@ -3850,7 +3884,7 @@ void _syncDebugStructure(const char *function, STRUCTURE const *psStruct, char c
 		break;
 	}
 
-	int list[] =
+	int values[] =
 	{
 		ch,
 
@@ -3863,7 +3897,15 @@ void _syncDebugStructure(const char *function, STRUCTURE const *psStruct, char c
 		(int)psStruct->currentBuildPts,
 		(int)psStruct->body,
 	};
-	_syncDebugIntList(function, "%c structure%d = p%d;pos(%d,%d,%d),status%d,type%d,%c%.0d,bld%d,body%d", list, ARRAY_SIZE(list));
+	static_assert(ARRAY_SIZE(values) == STRUCTURE_SYNC_VALUES, "STRUCTURE_SYNC_VALUES is out of step with the entry's values");
+	std::copy(std::begin(values), std::end(values), std::begin(list));
+}
+
+void _syncDebugStructure(const char *function, STRUCTURE const *psStruct, char ch)
+{
+	int list[STRUCTURE_SYNC_VALUES];
+	syncDebugStructureValues(psStruct, ch, list);
+	_syncDebugIntList(function, syncDebugStructureFormat, list, STRUCTURE_SYNC_VALUES);
 }
 
 int requestOpenGate(STRUCTURE *psStructure)
@@ -3930,7 +3972,9 @@ void structureUpdate(STRUCTURE *psBuilding, GameWorld& world)
 
 	const bool bMission = &world == &mission.gameWorld;
 
-	syncDebugStructure(psBuilding, '<');
+	int syncBefore[STRUCTURE_SYNC_VALUES];
+	syncDebugStructureValues(psBuilding, '<', syncBefore);
+	_syncDebugIntList(__FUNCTION__, syncDebugStructureFormat, syncBefore, STRUCTURE_SYNC_VALUES);
 
 	if (psBuilding->flags.test(OBJECT_FLAG_DIRTY) && !bMission)
 	{
@@ -4165,7 +4209,13 @@ void structureUpdate(STRUCTURE *psBuilding, GameWorld& world)
 		}
 	}
 
-	syncDebugStructure(psBuilding, '>');
+	// The closing entry only when this update changed something the entry carries.
+	int syncAfter[STRUCTURE_SYNC_VALUES];
+	syncDebugStructureValues(psBuilding, '>', syncAfter);
+	if (!std::equal(syncAfter + 1, syncAfter + STRUCTURE_SYNC_VALUES, syncBefore + 1))
+	{
+		_syncDebugIntList(__FUNCTION__, syncDebugStructureFormat, syncAfter, STRUCTURE_SYNC_VALUES);
+	}
 
 	CHECK_STRUCTURE(psBuilding);
 }
@@ -7088,16 +7138,30 @@ STRUCTURE *giftSingleStructure(STRUCTURE *psStructure, UBYTE attackPlayer, bool 
 			// remove structure from one list
 			removeStructureFromList(psStructure, gameWorld.objects);
 
+			// Clear the tile bits set for the old owner (AUXBITS_OUR_BUILDING for its allies, a gate's AUXBITS_NONPASSABLE
+			// for its enemies), and set them below as a load does for the new owner.
+			const bool padBlocking = structureRearmPadBlocking(psStructure, gameWorld.map);
+			auxStructureNonblocking(psStructure, gameWorld.map);
+
 			psStructure->selected = false;
 
 			// change player id
 			psStructure->player	= (UBYTE)attackPlayer;
+			gridNoteOwnerChange(psStructure);  // still in the grid, now under its new owner
 
 			//restore the resistance value
 			psStructure->resistance = (UWORD)structureResistance(psStructure->pStructureType, psStructure->player);
 
 			// add to other list.
 			addStructure(psStructure, gameWorld.objects);
+			if (psStructure->pStructureType->type != REF_REARM_PAD)  // as buildStructureDir() places it
+			{
+				auxStructureBlocking(psStructure, gameWorld.map);
+			}
+			else if (padBlocking)
+			{
+				structureApplyRearmPadBlocking(psStructure, gameWorld.map);
+			}
 
 			// increment structure count for new owner
 			UDWORD max = psStructure->pStructureType - asStructureStats;
@@ -7138,6 +7202,8 @@ STRUCTURE *giftSingleStructure(STRUCTURE *psStructure, UBYTE attackPlayer, bool 
 			{
 				buildingComplete(psStructure, gameWorld);
 			}
+			// buildingComplete() sets a gate's bits as closed: set them for the state the gate is in
+			structureApplyGateStateBlocking(psStructure, gameWorld.map);
 			//since the structure isn't being rebuilt, the visibility code needs to be adjusted
 			//make sure this structure is visible to selectedPlayer
 			psStructure->visible[attackPlayer] = UINT8_MAX;

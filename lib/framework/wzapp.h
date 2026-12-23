@@ -26,6 +26,7 @@
 #include "frame.h"
 #include "wzstring.h"
 #include "mainthreadexec.h"
+#include <string>
 #include <vector>
 #include <functional>
 #include <nonstd/optional.hpp>
@@ -62,6 +63,8 @@ void wzPumpEventsWhileLoading();
 void wzQuit(int exitCode);              ///< Quit game
 int wzGetQuitExitCode();
 void wzShutdown();
+/// Hides the window for the rest of the shutdown, which must not draw
+void wzHideWindow();
 std::vector<WINDOW_MODE> wzSupportedWindowModes();
 bool wzIsSupportedWindowMode(WINDOW_MODE mode);
 WINDOW_MODE wzGetNextWindowMode(WINDOW_MODE currentMode);
@@ -93,9 +96,51 @@ unsigned int wzGetCurrentDisplayScale();
 /// The active refresh rate of the display the window is currently on (0 when unknown)
 float wzGetCurrentDisplayRefreshRate();
 void wzGetWindowResolution(int *screen, unsigned int *width, unsigned int *height);
+
+/// Insets from each edge of the game's screen, in the units it's laid out in (pie_GetVideoBufferWidth/Height)
+struct WzScreenInsets
+{
+	int left = 0;
+	int top = 0;
+	int right = 0;
+	int bottom = 0;
+
+	bool operator==(const WzScreenInsets& other) const { return left == other.left && top == other.top && right == other.right && bottom == other.bottom; }
+	bool operator!=(const WzScreenInsets& other) const { return !(*this == other); }
+};
+/// The safe area: insets from the screen's edges where content can be covered or hard to reach, ex. by a camera
+/// cutout, a notch, rounded corners or system bars. Keep important and interactive content inside them, but keep
+/// drawing (ex. the 3D view) to the edges. When they change, the game is laid out again as after a resize
+/// (gameScreenSizeDidChange, with the same size). Main thread only.
+WzScreenInsets wzGetSafeAreaInsets();
+/// Replaces the platform's safe area (ex. to try layouts for a camera cutout on a desktop), or with nullopt returns to it
+void wzSetSafeAreaInsetsOverride(optional<WzScreenInsets> insets);
+
 bool wzHasClipboardText();
 WzString wzGetClipboardText();
 bool wzSetClipboardText(const char *text);
+
+/// A choice of files in a file dialog: its name, and its extensions separated by ';' (ex. "wz2100profile", or "*")
+struct WzFileDialogFilter
+{
+	std::string name;
+	std::string extensions;
+};
+/// Shows the system's dialog to open a file (the web build's file input). `onDone` runs on the main thread with the
+/// chosen path, or nothing if the dialog was cancelled or failed. Pass the path to wzReleasePickedFile() once it's read
+void wzShowOpenFileDialog(const std::vector<WzFileDialogFilter> &filters, const std::function<void (nonstd::optional<std::string> path)> &onDone);
+/// Saves `data` where the player chooses in the system's save dialog, suggesting `fileName` (the web build offers it
+/// as a download). `onDone` runs on the main thread: whether it was saved
+void wzSaveFileAs(const std::string &fileName, const std::vector<WzFileDialogFilter> &filters, const std::vector<char> &data, const std::function<void (bool saved)> &onDone);
+/// Runs `handler` with the path of each file dropped on the window (none: dropped files are ignored).
+/// Pass each path to wzReleasePickedFile() once it's read
+void wzSetFileDropHandler(const std::function<void (const std::string &path)> &handler);
+/// Reads a file anywhere on the system (a path from the dialogs or a drop, not the game's file system). Fails for a
+/// file larger than `maxSize`. `modified` (if not null) gets the time it was last changed, in seconds since 1970
+bool wzReadSystemFile(const std::string &path, size_t maxSize, std::vector<char> &data, int64_t *modified = nullptr);
+/// Wipes and removes the copy of a picked or dropped file that the web build keeps in memory
+/// (does nothing for any other path, or on other platforms)
+void wzReleasePickedFile(const std::string &path);
 void wzSetCursor(CURSOR index);
 CURSOR wzGetCursor();
 class iV_Image;

@@ -96,6 +96,12 @@ void pie_ShutDown()
 /***************************************************************************/
 
 static bool renderingFrame = false;
+static std::function<void(const gfx_api::RenderTopologySnapshot&)> beforeFrameGraphHook;
+
+void pie_SetBeforeFrameGraphHook(std::function<void(const gfx_api::RenderTopologySnapshot&)> hook)
+{
+	beforeFrameGraphHook = std::move(hook);
+}
 static gfx_api::CachedRenderGraph g_cachedFrameRenderGraph;
 
 gfx_api::CachedRenderGraph& pie_GetCachedFrameRenderGraph()
@@ -125,6 +131,7 @@ void pie_ScreenFrameRenderBegin()
 	{
 		gfx_api::context::get().reconcileSwapchainAtFrameOpen();
 		gfx_api::context::get().beginScreenFrame();
+		gfx_api::context::get().historyRegistry().beginFrame(gfx_api::context::get());
 	}
 
 	if (!gfx_api::context::isInitialized() || gfx_api::context::get().consumeScreenGeometryDirty())
@@ -154,8 +161,15 @@ void pie_ScreenFrameRenderEnd()
 		if (drawSwapchain)
 		{
 			const gfx_api::RenderTopologySnapshot snapshot = gfx_api::render_topology::snapshot(query);
+			if (beforeFrameGraphHook)
+			{
+				beforeFrameGraphHook(snapshot);
+			}
 			gfx_api::CachedRenderGraph& graph = pie_GetCachedFrameRenderGraph();
-			graph.ensureBuilt(snapshot);
+			const uint32_t historyPhase = gfx_api::context::isInitialized()
+				? gfx_api::context::get().historyRegistry().phase()
+				: 0u;
+			graph.ensureBuilt(snapshot, historyPhase);
 			graph.execute();
 			screenDoDumpToDiskIfRequired();
 		}
@@ -164,6 +178,7 @@ void pie_ScreenFrameRenderEnd()
 	if (gfx_api::context::isInitialized())
 	{
 		gfx_api::context::get().finishScreenFrame();
+		gfx_api::context::get().historyRegistry().endFrame();
 	}
 
 	renderingFrame = false;

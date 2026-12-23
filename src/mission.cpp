@@ -28,6 +28,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "hud/hudresults.h"
 #include "mission.h"
 #include "gamestate_harness.h" // continueLevels (test-only)
 
@@ -97,7 +98,12 @@
 #include "game_world.h"
 #include "wzapi.h"
 #include "screens/guidescreen.h"
+#include "hud/hudskin.h"
+#include "hud/hudpanelextension.h"
+#include "hud/intel/intelmodel.h"
 #include "lib/framework/loading_task.h"
+#include "hud/hudlayout.h"
+#include "titleui/library/ingamelibrary.h"
 
 #define		IDMISSIONRES_TXT		11004
 #define		IDMISSIONRES_LOAD		11005
@@ -114,7 +120,7 @@
 
 /* Transporter Timer form position */
 #define		TRAN_FORM_X			STAT_X
-#define		TRAN_FORM_Y			TIMER_Y
+#define		TRAN_FORM_Y			(TIMER_Y + SAFE_TOP)
 
 /* Transporter Timer position */
 #define		TRAN_TIMER_X			4
@@ -235,6 +241,44 @@ static void clearDroidTargetsIf(DROID *psDroid, Pred pred)
 	}
 }
 
+// Clear a droid's queued and pending orders whose target matches pred
+template <typename Pred>
+static void clearDroidOrderListTargetsIf(DROID *psDroid, Pred pred)
+{
+	std::vector<BASE_OBJECT *> listTargets;
+	for (const DroidOrder &order : psDroid->asOrderList)
+	{
+		if (order.psObj && pred(order.psObj))
+		{
+			listTargets.push_back(order.psObj);
+		}
+	}
+	for (BASE_OBJECT *psTarget : listTargets)
+	{
+		orderClearTargetFromDroidList(psDroid, psTarget);
+	}
+}
+
+// Call fn for every droid in the list, and for every droid carried by a transporter in it
+template <typename Fn>
+static void forEachDroidAndCargo(const DroidList &droids, Fn fn)
+{
+	for (DROID *psDroid : droids)
+	{
+		fn(psDroid);
+		if (psDroid->isTransporter() && psDroid->psGroup)
+		{
+			for (DROID *psCargo : psDroid->psGroup->psList)
+			{
+				if (psCargo != psDroid)
+				{
+					fn(psCargo);
+				}
+			}
+		}
+	}
+}
+
 // Clear a structure's weapon targets that match pred
 template <typename Pred>
 static void clearStructureTargetsIf(STRUCTURE *psStruct, Pred pred)
@@ -320,18 +364,7 @@ static void clearReferencesToOffWorldObjects()
 
 	auto clearDroidReferences = [&isOffWorld](DROID *psDroid) {
 		clearDroidTargetsIf(psDroid, isOffWorld);
-		std::vector<BASE_OBJECT *> listTargets;
-		for (const DroidOrder &order : psDroid->asOrderList)
-		{
-			if (isOffWorld(order.psObj))
-			{
-				listTargets.push_back(order.psObj);
-			}
-		}
-		for (BASE_OBJECT *psTarget : listTargets)
-		{
-			orderClearTargetFromDroidList(psDroid, psTarget);
-		}
+		clearDroidOrderListTargetsIf(psDroid, isOffWorld);
 	};
 	for (const PerPlayerDroidLists *droidLists : {&mission.gameWorld.objects.droids, &apsLimboDroids})
 	{
@@ -1384,6 +1417,7 @@ LoadingTask<> startMissionCampaignStart(ResourceLoadingController& controller, G
 
 	// Clear out all intelligence screen messages
 	freeMessages();
+	hudIntelReset();
 
 	// Check no units left with any settings that are invalid
 	clearCampaignUnits();
@@ -1403,6 +1437,7 @@ LoadingTask<> startMissionCampaignChange(ResourceLoadingController& controller, 
 {
 	// Clear out all intelligence screen messages
 	freeMessages();
+	hudIntelReset();
 
 	// Cancel any research active in a lab
 	CancelAllResearch(selectedPlayer);
@@ -2098,9 +2133,9 @@ bool intAddMissionTimer()
 	sFormInit.width = iV_GetImageWidth(IntImages, IMAGE_MISSION_CLOCK); //TIMER_WIDTH;
 	sFormInit.height = iV_GetImageHeight(IntImages, IMAGE_MISSION_CLOCK); //TIMER_HEIGHT;
 	sFormInit.x = (SWORD)(RADTLX + RADWIDTH - sFormInit.width);
-	sFormInit.y = (SWORD)TIMER_Y;
+	sFormInit.y = (SWORD)(TIMER_Y + SAFE_TOP);
 	sFormInit.calcLayout = LAMBDA_CALCLAYOUT_SIMPLE({
-		psWidget->move((SWORD)(RADTLX + RADWIDTH - psWidget->width() - 18), TIMER_Y);
+		psWidget->move((SWORD)(RADTLX + RADWIDTH - psWidget->width() - 18), TIMER_Y + SAFE_TOP);
 	});
 	sFormInit.UserData = PACKDWORD_TRI(0, IMAGE_MISSION_CLOCK, IMAGE_MISSION_CLOCK_UP);
 	sFormInit.pDisplay = intDisplayMissionClock;
@@ -2119,18 +2154,38 @@ bool intAddMissionTimer()
 	sLabInit.y = TIMER_LABELY;
 	sLabInit.width = sFormInit.width;//TIMER_WIDTH;
 	sLabInit.height = sFormInit.height;//TIMER_HEIGHT;
+	sLabInit.calcLayout = LAMBDA_CALCLAYOUT_SIMPLE({
+		psWidget->move(TIMER_LABELX + currentHudSkin().timerIconGutter(), TIMER_LABELY);
+	});
 	sLabInit.pText = WzString::fromUtf8("00:00:00");
 	sLabInit.pCallback = intUpdateMissionTimer;
 
-	if (!widgAddLabel(psWScreen, &sLabInit))
+	W_LABEL *psTime = widgAddLabel(psWScreen, &sLabInit);
+	if (!psTime)
 	{
 		return false;
 	}
+	hudSetSkinPlacedWidget(psTime->shared_from_this());
 
 	return true;
 }
 
 //add the Transporter timer into the top left hand corner of the screen
+bool missionShowTimerRowForTests(bool launch)
+{
+	bool ok = intAddMissionTimer();
+	if (!launch)
+	{
+		return intAddTransporterTimer() && ok;
+	}
+	// (the launch button is campaign only)
+	const bool multiPlayer = bMultiPlayer;
+	bMultiPlayer = false;
+	ok = intAddTransporterLaunch(nullptr) && ok;
+	bMultiPlayer = multiPlayer;
+	return ok;
+}
+
 bool intAddTransporterTimer()
 {
 	// Make sure that Transporter Launch button isn't up as well
@@ -2147,12 +2202,15 @@ bool intAddTransporterTimer()
 	sFormInit.formID = 0;
 	sFormInit.id = IDTRANTIMER_BUTTON;
 	sFormInit.style = WFORM_CLICKABLE | WFORM_NOCLICKMOVE;
-	sFormInit.x = TRAN_FORM_X;
+	sFormInit.x = hudTransporterButtonX(TRAN_FORM_X);
 	sFormInit.y = TRAN_FORM_Y;
+	sFormInit.calcLayout = LAMBDA_CALCLAYOUT_SIMPLE({
+		psWidget->move(hudTransporterButtonX(TRAN_FORM_X), TRAN_FORM_Y);
+	});
 	sFormInit.width = iV_GetImageWidth(IntImages, IMAGE_TRANSETA_UP);
 	sFormInit.height = iV_GetImageHeight(IntImages, IMAGE_TRANSETA_UP);
 	sFormInit.pTip = _("Load Transport");
-	sFormInit.pDisplay = intDisplayImageHilight;
+	sFormInit.pDisplay = intDisplayTransporterButton;
 	sFormInit.UserData = PACKDWORD_TRI(0, IMAGE_TRANSETA_DOWN, IMAGE_TRANSETA_UP);
 
 	W_FORM * pForm = widgAddForm(psWScreen, &sFormInit);
@@ -2580,6 +2638,45 @@ static bool _intAddMissionResult(bool result, bool bPlaySuccess, bool showBackDr
 	// ensure these widgets are deleted before attempting to create
 	intDestroyMissionResultWidgets();
 
+	if (hudResultsEnabled())
+	{
+		// the Modern skin's screens, with the same buttons (and ids) as below
+		const bool multiplayerHostQuit = bMultiPlayer && NetPlay.bComms && !NetPlay.isHost && !NetPlay.isHostAlive;
+		std::vector<HudResultsButton> buttons;
+		if (result || bMultiPlayer)
+		{
+			// (in multiplayer, the game can't go on for long once over: only in a skirmish)
+			if ((!bMultiPlayer && !testPlayerHasWon()) || (bMultiPlayer && !NetPlay.bComms && !multiplayerHostQuit))
+			{
+				buttons.push_back({IDMISSIONRES_CONTINUE, _("Continue Game"), !bMultiPlayer, nullptr});
+			}
+			if (bMultiPlayer || testPlayerHasWon())
+			{
+				buttons.push_back({IDMISSIONRES_QUIT, _("Quit To Main Menu"), true, nullptr});
+			}
+		}
+		else
+		{
+			buttons.push_back({IDMISSIONRES_QUIT, _("Quit To Main Menu"), false, nullptr});
+			buttons.push_back({IDMISSIONRES_LOAD, _("Load Saved Game"), true, nullptr});
+		}
+		auto root = bMultiPlayer ? hudMakeGameResults(false, result, customTitle ? customTitle : "", std::move(buttons))
+		                         : hudMakeCampaignResults(result, std::move(buttons));
+		root->id = IDMISSIONRES_BACKFORM;
+		if (!root->children().empty())
+		{
+			root->children().front()->id = IDMISSIONRES_FORM;
+		}
+		psWScreen->psForm->attach(root);
+		intMode = INT_MISSIONRES;
+		MissionResUp = true;
+		if (result && bPlaySuccess)
+		{
+			audio_QueueTrack(ID_SOUND_OBJECTIVE_ACCOMPLISHED);
+		}
+		return true;
+	}
+
 	sFormInit.formID		= 0;
 	sFormInit.id			= IDMISSIONRES_BACKFORM;
 	sFormInit.style			= WFORM_PLAIN;
@@ -2748,36 +2845,17 @@ void intRemoveMissionResultNoAnim()
 	intShowGroupSelectionMenu();
 }
 
+void intSetMissionResultVisible(bool visible)
+{
+	if (WIDGET *results = widgGetFromID(psWScreen, IDMISSIONRES_BACKFORM))
+	{
+		results->show(visible);
+	}
+}
+
 void intRunMissionResult()
 {
 	wzSetCursor(CURSOR_DEFAULT);
-
-	if (bLoadSaveUp)
-	{
-		if (runLoadSave(false)) // check for file name.
-		{
-			if (strlen(sRequestResult))
-			{
-				debug(LOG_SAVE, "Returned %s", sRequestResult);
-
-				if (!bRequestLoad)
-				{
-					// NOTE: this mission-results save path is currently unreachable (FUTURE TODO: remove)
-					// (the "Save Game" button is no longer added)
-					// GTYPE_SAVE_START is deprecated, so use MIDMISSION
-					// At the next safe point (see gamestate_capture.h)
-					std::string path = sRequestResult;
-					requestGameStateCapture([path]() {
-						char msg[256] = {'\0'};
-						saveGame(path.c_str(), GTYPE_SAVE_MIDMISSION);
-						sstrcpy(msg, _("GAME SAVED :"));
-						sstrcat(msg, savegameWithoutExtension(path.c_str()));
-						addConsoleMessage(msg, LEFT_JUSTIFY, NOTIFY_MESSAGE);
-					});
-				}
-			}
-		}
-	}
 }
 
 static void missionContineButtonPressed()
@@ -2802,11 +2880,10 @@ void intProcessMissionResult(UDWORD id)
 	switch (id)
 	{
 	case IDMISSIONRES_LOAD:
-		// throw up some filerequester
-		addLoadSave(LOAD_MISSIONEND, _("Load Saved Game"));
+		inGameLibraryShow(LibraryMode::Load, InGameLibraryFrom::MissionResults);
 		break;
 	case IDMISSIONRES_SAVE:
-		addLoadSave(SAVE_MISSIONEND, _("Save Game"));
+		inGameLibraryShow(LibraryMode::Save, InGameLibraryFrom::MissionResults);
 		if (widgGetFromID(psWScreen, IDMISSIONRES_QUIT) == nullptr)
 		{
 			//Add Quit Button now save has been pressed
@@ -2833,10 +2910,6 @@ void intProcessMissionResult(UDWORD id)
 		// catered for by hci.c.
 		break;
 	case IDMISSIONRES_CONTINUE:
-		if (bLoadSaveUp)
-		{
-			closeLoadSave();				// close save interface if it's up.
-		}
 		missionContineButtonPressed();
 		break;
 
@@ -3287,7 +3360,21 @@ void missionDestroyObjects()
 		clearStructureTargetsIf(psStruct, isDead);
 	}
 
-	// FIXME: check that orders do not reference anything bad?
+	// The objects removed above are freed below with no tick in between,
+	// so no droid update clears its references to them.
+	// NOTE: only what is being freed is cleared, not a droid that merely left the current list.
+	auto isBeingFreed = [](const BASE_OBJECT *psObj) { return ::isDead(psObj); };
+	auto clearReferencesToFreed = [&isBeingFreed](DROID *psDroid) {
+		clearDroidTargetsIf(psDroid, isBeingFreed);
+		clearDroidOrderListTargetsIf(psDroid, isBeingFreed);
+	};
+	for (const PerPlayerDroidLists *droidLists : {&gameWorld.objects.droids, &mission.gameWorld.objects.droids, &apsLimboDroids})
+	{
+		for (const DroidList &droids : *droidLists)
+		{
+			forEachDroidAndCargo(droids, clearReferencesToFreed);
+		}
+	}
 
 	if (!psDestroyedObj.empty())
 	{

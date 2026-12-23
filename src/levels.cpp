@@ -59,8 +59,12 @@
 #include "qtscript.h"
 #include "wrappers.h"
 #include "activity.h"
+#include "hud/intel/intelmodel.h"
+#include "objectives.h"
+#include "hud/intel/objectivescard.h"
 #include <wzmaplib/map_package.h>
 
+#include <algorithm>
 #include <unordered_set>
 #include <vector>
 
@@ -192,6 +196,24 @@ LEVEL_DATASET *levFindDataSet(char const *name, Sha256 const *hash)
 		}
 	}
 
+	return nullptr;
+}
+
+LEVEL_DATASET *levFindMapDataSet(LEVEL_DATASET *level)
+{
+	if (level == nullptr || (level->type != LEVEL_TYPE::LDS_EXPAND && level->type != LEVEL_TYPE::LDS_EXPAND_LIMBO))
+	{
+		return level;
+	}
+	auto it = std::find(psLevels.begin(), psLevels.end(), level);
+	while (it != psLevels.begin())
+	{
+		--it;
+		if ((*it)->type == LEVEL_TYPE::LDS_CAMSTART || (*it)->type == LEVEL_TYPE::LDS_CAMCHANGE)
+		{
+			return *it;
+		}
+	}
 	return nullptr;
 }
 
@@ -1491,6 +1513,13 @@ LoadingTask<> levLoadDataTask(ResourceLoadingController &controller, LevLoadJobP
 	       "The LC_NUMERIC locale is not \"C\" - this may break level-data parsing depending on the user's system locale settings");
 
 	levelLoadType = params.saveType;
+	objectivesReset();   // (A save brings its own)
+	hudObjectivesLevelStarts(params.pSaveName != nullptr);
+	if (params.pSaveName != nullptr)
+	{
+		// (The save's own log, if it has one, comes with its local state)
+		hudIntelReset();
+	}
 
 	LevLoadContext ctx;
 	ctx.name = std::move(params.name);

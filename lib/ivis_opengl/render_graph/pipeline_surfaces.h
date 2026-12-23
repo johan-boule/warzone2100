@@ -67,9 +67,10 @@ struct BlurResolution
 	}
 };
 
-/// Independent SSAO/SSR/fog/range-ring catalog requests.
-/// When any effect is enabled the scene prepass provides depth for the separated forward transparents, plus effect-specific capabilities via `prepassNeeds(cfg)`.
-/// With all effects off the transparents draw fused in ScenePass and no prepass runs.
+/// Independent SSAO/SSR/fog/range-ring/contact-shadow catalog requests.
+/// When any post-effect is enabled the scene prepass provides depth for the separated forward transparents, plus effect-specific capabilities via `prepassNeeds(cfg)`.
+/// Contact shadows can also enable the prepass as lighting-prepare while transparents stay fused.
+/// With all requests off the transparents draw fused in ScenePass and no prepass runs.
 struct SceneEffectSurfaces
 {
 	bool ssao = false;
@@ -80,6 +81,44 @@ struct SceneEffectSurfaces
 	bool rangeRings = false;
 	/// Bloom requested (its passes and surfaces exist only while the scene is HDR)
 	bool bloom = false;
+	bool contactShadows = false;
+	BlurResolution contactShadowsResolution;
+
+	PrepassNeed contactPrepassNeed() const
+	{
+		return contactShadows ? (PrepassNeed::Depth | PrepassNeed::Normals) : PrepassNeed::None;
+	}
+	/// The Design Bay (title screen) wants its blur chain for frosted-glass panels
+	bool menuBlur = false;
+	/// The Design Bay's shadow atlas: the key light shadow (size x size) and its sky-visibility maps (size / 2 x size), in
+	/// two targets (0 = none)
+	uint32_t menuShadowAtlasSize = 0;
+	/// The Design Bay's depth of field (a sampleable scene depth and a scene-sized output, its out-of-focus field
+	/// gathered at half resolution, the largest blur within reach in two eighth-sized maps, and a half-sized map of
+	/// how the scene's colors vary)
+	bool menuDof = false;
+	/// The Design Bay's key light beam's haze at half resolution, in a pass of its own
+	/// (a half-sized target that the detail pass adds)
+	bool menuHaze = false;
+	/// The Design Bay's floor shadows (the key light's and the sky visibility) at half resolution, in a pass of their
+	/// own before the scene (a half-sized target that the background samples)
+	bool menuFloorShadow = false;
+	/// The Design Bay's lens dirt and anamorphic streaks at a quarter of the resolution, in a pass of their own
+	/// before the composite (a quarter-sized target that the composite samples)
+	bool menuLensFx = false;
+	/// The Design Bay's detail pass (a sampleable scene depth and a scene-sized output), with its contact shading at
+	/// half resolution in a pass of its own after the scene (a half-sized target that the detail pass upsamples)
+	bool menuDetail = false;
+	/// The Design Bay's settled accumulation (a scene-sized running mean)
+	bool menuAccum = false;
+	/// The Design Bay's glossy floor: the floor reflection at half resolution in targets of its own (color and
+	/// depth), and blurred to a quarter
+	bool menuReflection = false;
+	/// The Design Bay's anti-aliasing (SMAA, with its own edge, weight and output surfaces)
+	bool menuSmaa = false;
+	/// The size of MenuHandoff (the Design Bay's last frame, for the loading screen), fixed when it's taken (0 = none)
+	uint32_t menuHandoffWidth = 0;
+	uint32_t menuHandoffHeight = 0;
 
 	bool operator==(const SceneEffectSurfaces& other) const
 	{
@@ -89,7 +128,21 @@ struct SceneEffectSurfaces
 			&& ssrResolution == other.ssrResolution
 			&& fog == other.fog
 			&& rangeRings == other.rangeRings
-			&& bloom == other.bloom;
+			&& bloom == other.bloom
+			&& contactShadows == other.contactShadows
+			&& contactShadowsResolution == other.contactShadowsResolution
+			&& menuBlur == other.menuBlur
+			&& menuShadowAtlasSize == other.menuShadowAtlasSize
+			&& menuDof == other.menuDof
+			&& menuHaze == other.menuHaze
+			&& menuFloorShadow == other.menuFloorShadow
+			&& menuLensFx == other.menuLensFx
+			&& menuDetail == other.menuDetail
+			&& menuAccum == other.menuAccum
+			&& menuReflection == other.menuReflection
+			&& menuSmaa == other.menuSmaa
+			&& menuHandoffWidth == other.menuHandoffWidth
+			&& menuHandoffHeight == other.menuHandoffHeight;
 	}
 
 	bool enabled(ScenePostEffectId id) const
@@ -120,6 +173,47 @@ struct SceneEffectSurfaces
 	}
 };
 
+/// Owner of a separable blur chain. Not a ScenePostEffectId — contact shadows are lighting-prepare.
+enum class BlurOwnerId : uint8_t
+{
+	None,
+	Ssao,
+	Ssr,
+	ContactShadows,
+};
+
+inline BlurResolution blurResolution(const SceneEffectSurfaces& cfg, BlurOwnerId owner)
+{
+	switch (owner)
+	{
+	case BlurOwnerId::Ssao:
+		return cfg.ssaoResolution;
+	case BlurOwnerId::Ssr:
+		return cfg.ssrResolution;
+	case BlurOwnerId::ContactShadows:
+		return cfg.contactShadowsResolution;
+	case BlurOwnerId::None:
+		break;
+	}
+	return BlurResolution{};
+}
+
+inline bool blurOwnerEnabled(const SceneEffectSurfaces& cfg, BlurOwnerId owner)
+{
+	switch (owner)
+	{
+	case BlurOwnerId::Ssao:
+		return cfg.ssao;
+	case BlurOwnerId::Ssr:
+		return cfg.ssr;
+	case BlurOwnerId::ContactShadows:
+		return cfg.contactShadows;
+	case BlurOwnerId::None:
+		break;
+	}
+	return false;
+}
+
 /// <summary>
 /// Named persistent render targets shared across passes (scene, swapchain, shadow map).
 ///
@@ -145,6 +239,12 @@ enum class PipelineSurfaceId : uint8_t
 	/// Scene-sized view-space normals (RGB) + SSAO application weight (A).
 	/// Water writes A = 0 so SSAO skips lakes; SSR uses (1-A) as the reflector mask.
 	ScenePrepassNormals,
+	/// Contact-shadow generate / shared-size blur V output (R8 visibility, 1 = lit).
+	ContactShadowRaw,
+	/// Horizontal contact-shadow blur ping-pong (R8).
+	ContactShadowBlurH,
+	/// Blur-resolution dest when contact-shadow blur is coarser than generate (R8).
+	ContactShadowBlurred,
 	/// SSAO generate output / final blurred AO when generate and blur share a size.
 	SSAORaw,
 	/// Horizontal SSAO blur intermediate.
@@ -176,6 +276,51 @@ enum class PipelineSurfaceId : uint8_t
 	BloomMip3,
 	BloomMip4,
 	BloomMip5,
+	/// Design Bay blur chain (title screen only): 1/8 of the scene (also the composite's glow), then 1/16, sampled by
+	/// frosted-glass menu panels
+	MenuBlur8,
+	MenuBlur16,
+	/// Design Bay shadow atlas (title screen only): the key light shadow, sampled as raw depth
+	MenuShadowAtlas,
+	/// Design Bay shadow atlas (title screen only): the sky-visibility ("dome") maps, sampled as raw depth
+	MenuShadowDome,
+	/// Design Bay sampleable scene depth (title screen only, for the depth of field and the detail pass)
+	MenuSceneDepth,
+	/// Design Bay depth of field output (title screen only)
+	MenuDofColor,
+	/// Design Bay depth of field, its out-of-focus field at half resolution (title screen only)
+	MenuDofHalfColor,
+	/// Design Bay depth of field, how the scene's colors vary in each 2x2 pixels (title screen only)
+	MenuDofVariation,
+	/// Design Bay depth of field, the largest blur in each 8x8 block of the scene, and how much its colors vary (title
+	/// screen only)
+	MenuDofTiles,
+	/// Design Bay depth of field, the largest blur within reach of each 8x8 block of the scene, and how much the scene's
+	/// colors vary there (title screen only)
+	MenuDofReach,
+	/// Design Bay key light beam's haze at half resolution (title screen only, the detail pass adds it)
+	MenuHazeColor,
+	/// Design Bay floor's shadows (the key light's and the sky visibility) at half resolution (title screen only)
+	MenuFloorShadowColor,
+	/// Design Bay lens dirt and anamorphic streaks at a quarter of the resolution (title screen only)
+	MenuLensFx,
+	/// Design Bay contact shading (its obscurance) at half resolution (title screen only)
+	MenuContactShade,
+	/// Design Bay detail pass output (title screen only)
+	MenuDetailColor,
+	/// Design Bay settled accumulation: the running mean of the still scene (title screen only)
+	MenuAccumColor,
+	/// Design Bay floor reflection (title screen only): the mirrored scene at half resolution (alpha codes its height),
+	/// its depth, and its blur at a quarter
+	MenuReflection,
+	MenuReflectionDepth,
+	MenuReflectionBlur,
+	/// Design Bay anti-aliasing (title screen only): SMAA edges, blend weights, and the anti-aliased scene
+	MenuSmaaEdges,
+	MenuSmaaWeights,
+	MenuSmaaColor,
+	/// Design Bay's last frame, kept for the loading screen that follows the title (persistent: it outlives a resize)
+	MenuHandoff,
 	/// Display referred output of the tonemap pass, present only when the scene is HDR.
 	TonemapColor,
 	ShadowMap,
@@ -213,6 +358,12 @@ enum class SurfaceExtentPolicy : uint8_t
 	/// sceneW/H divided by the owner effect's selected blur-resolution stage.
 	MatchSceneDivided,
 	ShadowMapSquare,
+	/// `effects.menuShadowAtlasSize` a side
+	MenuShadowAtlas,
+	/// `effects.menuShadowAtlasSize` / 2 wide, `effects.menuShadowAtlasSize` high
+	MenuShadowDome,
+	/// `effects.menuHandoffWidth` x `effects.menuHandoffHeight`
+	MenuHandoff,
 };
 
 /// Which stage of a scene effect's blur resolution `MatchSceneDivided` uses.
@@ -273,6 +424,10 @@ enum class SurfaceFormatClass : uint8_t
 	FixedRGBA8,
 	/// Fixed FORMAT_R8_UNORM (e.g. SSAO occlusion buffers).
 	SingleChannelR8,
+	/// Scene referred color with a full alpha channel: the scene format when it has one, else its nearest with one
+	/// (FORMAT_R16G16B16A16_SFLOAT for FORMAT_B10G11R11_UFLOAT_PACK32 and, where it renders, for
+	/// FORMAT_A2B10G10R10_UNORM_PACK32, whose alpha has only 2 bits, else FORMAT_RGBA8_UNORM_PACK8).
+	SceneColorWithAlpha,
 };
 
 /// Abstract GPU usage flags the backend must honor when allocating.
@@ -323,15 +478,55 @@ enum class SurfaceEnablePolicy : uint8_t
 	HdrSceneActive,
 	/// Catalog row owned by a `ScenePostEffectId` (`sceneEffect`).
 	ScenePostEffect,
-	/// Extra effect-owned buffer when blur resolves smaller than generate.
+	/// Extra buffer when blur resolves smaller than generate (`blurOwner`).
 	SeparateBlurBuffers,
+	/// Contact-shadow lighting-prepare surfaces (`effects.contactShadows`).
+	ContactShadows,
 	/// Scene prepass depth/normals when `prepassNeeds` is not None.
 	ScenePrepassActive,
 	/// Scene prepass normals only when `prepassNeeds` includes Normals (example: SSAO).
 	ScenePrepassNormalsActive,
 	/// Bloom requested and the scene is HDR.
 	BloomActive,
+	/// The Design Bay blur chain is requested (title screen only).
+	MenuBlurActive,
+	/// The Design Bay shadow atlas is requested (title screen only).
+	MenuShadowAtlasActive,
+	/// The Design Bay depth of field is requested (title screen only).
+	MenuDofActive,
+	/// The Design Bay's beam haze at half resolution is requested, with the detail pass and the shadow atlas (title screen only).
+	MenuHazeActive,
+	/// The Design Bay's floor shadows at half resolution are requested, with the shadow atlas (title screen only).
+	MenuFloorShadowActive,
+	/// The Design Bay's lens effects at a quarter of the resolution are requested, with the blur chain (title screen only).
+	MenuLensFxActive,
+	/// The Design Bay's contact shading at half resolution is requested, with the detail pass (title screen only).
+	MenuContactActive,
+	/// The Design Bay's sampleable scene depth: the depth of field or the detail pass is requested (title screen only).
+	MenuSceneDepthActive,
+	/// The Design Bay detail pass is requested (title screen only).
+	MenuDetailActive,
+	/// The Design Bay settled accumulation is requested (title screen only).
+	MenuAccumActive,
+	/// The Design Bay glossy floor is requested (title screen only).
+	MenuReflectionActive,
+	/// The Design Bay anti-aliasing is requested (title screen only).
+	MenuSmaaActive,
+	/// The Design Bay's last frame is kept for the loading screen.
+	MenuHandoffActive,
 };
+
+/// Whether a row is one slot of a temporal history pair.
+enum class SurfaceHistoryPolicy : uint8_t
+{
+	None,
+	/// Logical id named by blueprints. `historyPartner` holds the other slot.
+	PingPong,
+	/// Hidden second slot. Never named by blueprints; resolved through its logical row.
+	PingPongPartner,
+};
+
+enum class HistorySlot : uint8_t { Current, Previous };
 
 /// How the backend materializes the surface (allocate vs WSI import).
 enum class SurfaceProvisionMode : uint8_t
@@ -346,6 +541,7 @@ enum class SurfaceStorageKind : uint8_t
 {
 	None,                    // WSI rows; must be None if provisionMode != Allocate
 	SampledColor2D,          // VkRenderedImage / GL color texture
+	StorageColor2D,          // sampled color image that compute can write
 	MsaaColorAttachment,     // Vk MSAA color image / GL MSAA color renderbuffer
 	DepthStencilAttachment,  // Vk depth image / GL depth-stencil renderbuffer
 	SampledDepthArray,       // VkDepthMapImage + cascade views / GL depth array + compare
@@ -374,10 +570,45 @@ struct PipelineSurfaceCatalogEntry
 	SurfaceLifetimePolicy lifetimePolicy = SurfaceLifetimePolicy::SwapchainBound;
 	PipelineSurfaceId formatCompanion = PipelineSurfaceId::Count; // MatchCompanion only
 	BlurResolutionStage blurResolutionStage = BlurResolutionStage::None;
-	/// Owner used by ScenePostEffect/SeparateBlurBuffers and divided blur extents.
+	/// Owner used by ScenePostEffect enable policy (SSAO/SSR/Fog/Rings).
 	ScenePostEffectId sceneEffect = ScenePostEffectId::Count;
+	/// Owner used by SeparateBlurBuffers and divided blur extents.
+	BlurOwnerId blurOwner = BlurOwnerId::None;
 	/// Fixed divisor for `MatchSceneDivided` rows without a blur-resolution stage (bloom levels).
 	uint32_t extentDivisor = 1;
+	SurfaceHistoryPolicy historyPolicy = SurfaceHistoryPolicy::None;
+	/// The other row of a PingPong / PingPongPartner pair. Count when historyPolicy is None.
+	PipelineSurfaceId historyPartner = PipelineSurfaceId::Count;
+};
+
+/// Physical row for a logical surface, decided from its catalog entry. Non-history entries return
+/// `logical` unchanged. Pure, so tests can drive it with synthetic entries.
+PipelineSurfaceId historyPhysicalSurface(const PipelineSurfaceCatalogEntry& cat, PipelineSurfaceId logical,
+	HistorySlot slot, uint32_t phase);
+/// Catalog-lookup wrapper around the entry-based overload.
+PipelineSurfaceId historyPhysicalSurface(PipelineSurfaceId logical, HistorySlot slot, uint32_t phase);
+/// True for the logical row of a ping-pong pair (PingPong, not the hidden partner).
+bool isHistorySurface(PipelineSurfaceId id);
+/// True for the hidden partner row of a ping-pong pair.
+bool isHistoryPartnerSurface(PipelineSurfaceId id);
+
+/// One ping-pong pair the history registry tracks: the logical row and its hidden partner.
+struct TrackedHistorySurface
+{
+	PipelineSurfaceId logical = PipelineSurfaceId::Count;
+	PipelineSurfaceId partner = PipelineSurfaceId::Count;
+};
+
+/// Logical history surfaces in the catalog, paired with their hidden partner slots.
+std::vector<TrackedHistorySurface> collectHistorySurfaces();
+
+/// Read-only view of per-surface GPU object generations. `gfx_api::context` implements it
+/// through its existing pipelineSurfaceGeneration() virtual; tests install a stub instead.
+class SurfaceGenerationSource
+{
+public:
+	virtual ~SurfaceGenerationSource() = default;
+	virtual uint64_t pipelineSurfaceGeneration(PipelineSurfaceId id) const = 0;
 };
 
 /// Runtime identity produced by resolve; consumed by ensure / matches.
@@ -429,6 +660,8 @@ struct SurfaceCapabilityHints
 	pixel_format displayColorFormat = pixel_format::FORMAT_RGBA8_UNORM_PACK8;
 	pixel_format depthStencilFormat = pixel_format::FORMAT_D24_UNORM_S8;
 	pixel_format depthSampledFormat = pixel_format::FORMAT_D24_UNORM_S8;
+	/// FORMAT_R16G16B16A16_SFLOAT can be rendered to (single sampled).
+	bool halfFloatColor = false;
 };
 
 constexpr size_t PIPELINE_SURFACE_COUNT = static_cast<size_t>(PipelineSurfaceId::Count);
@@ -502,6 +735,8 @@ class PipelineSurfaceStore
 {
 public:
 	abstract_texture* get(PipelineSurfaceId id) const;
+	/// Bumps on every successful create and every destroy, so a recreated image cannot match a previous one.
+	uint64_t generation(PipelineSurfaceId id) const;
 	const ResolvedSurfaceSpec& spec(PipelineSurfaceId id) const;
 	bool has(PipelineSurfaceId id) const;
 	PipelineSurfaceUsage usage(PipelineSurfaceId id) const;
@@ -520,6 +755,9 @@ public:
 
 private:
 	std::array<PipelineSurfaceSlotView, PIPELINE_SURFACE_COUNT> _slots {};
+	std::array<uint64_t, PIPELINE_SURFACE_COUNT> _generations {};
+
+	void bumpGeneration(PipelineSurfaceId id);
 
 	static bool matches(const PipelineSurfaceSlotView& slot, const ResolvedSurfaceSpec& spec);
 };

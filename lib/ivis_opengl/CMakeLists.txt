@@ -12,12 +12,15 @@ file(GLOB HEADERS
 	"culling.h"
 	"gfx_api.h"
 	"gfx_pipelines.h"
+	"scene_lighting_inputs.h"
 	"gfx_api_formats_def.h"
 	"gfx_api_frame_resource_cache.h"
 	"gfx_api_gl.h"
 	"gfx_api_image_basis_priv.h"
 	"gfx_api_image_compress_priv.h"
 	"gfx_api_null.h"
+	"gfx_api_texture_prepare.h"
+	"glrenderername.h"
 	"gfx_api_vk.h"
 	"render_graph/attachment.h"
 	"render_graph/blueprint.h"
@@ -28,6 +31,7 @@ file(GLOB HEADERS
 	"render_graph/layout_timeline.h"
 	"render_graph/read_scope.h"
 	"render_graph/pass_resolve.h"
+	"render_graph/pipeline_prewarm.h"
 	"render_graph/pipeline_surfaces.h"
 	"render_graph/render_pass.h"
 	"render_graph/render_pass_id.h"
@@ -54,6 +58,7 @@ file(GLOB HEADERS
 	"jpeg_encoder.h"
 	"jpeg_util.h"
 	"pieblitfunc.h"
+	"pieshapes.h"
 	"pieclip.h"
 	"piedef.h"
 	"piefunc.h"
@@ -70,6 +75,7 @@ file(GLOB HEADERS
 	"smaa_luts.h"
 	"tex.h"
 	"textdraw.h"
+	"vectorimage.h"
 	"3rdparty/AreaTex.h"
 	"3rdparty/SearchTex.h"
 	"3rdparty/stb_image_resize.h"
@@ -93,14 +99,20 @@ file(GLOB SRC
 	"render_graph/read_scope.cpp"
 	"render_graph/frame_blueprint.cpp"
 	"render_graph/pass_resolve.cpp"
+	"render_graph/pipeline_prewarm.cpp"
+	"render_graph/pipeline_prewarm_step.cpp"
 	"render_graph/pipeline_surfaces.cpp"
 	"render_graph/scene_post_effects.cpp"
+	"render_graph/separable_blur_prepare.cpp"
+	"render_graph/history_registry.cpp"
 	"render_graph/topology.cpp"
 	"gfx_api_vk.cpp"
+	"glrenderername.cpp"
 	"imdload.cpp"
 	"jpeg_encoder.cpp"
 	"jpeg_util.cpp"
 	"pieblitfunc.cpp"
+	"pieshapes.cpp"
 	"pieclip.cpp"
 	"piedraw.cpp"
 	"piefunc.cpp"
@@ -116,6 +128,7 @@ file(GLOB SRC
 	"smaa_luts.cpp"
 	"tex.cpp"
 	"textdraw.cpp"
+	"vectorimage.cpp"
 	"3rdparty/stb_image_resize.cpp"
 )
 
@@ -156,6 +169,8 @@ else()
 	target_link_libraries(ivis-opengl PRIVATE PNG::PNG)
 endif()
 target_link_libraries(ivis-opengl PRIVATE mikktspace)
+target_link_libraries(ivis-opengl PRIVATE FastFloat::fast_float)
+target_link_libraries(ivis-opengl PRIVATE thorvg)
 target_link_libraries(ivis-opengl PUBLIC glad)
 target_link_libraries(ivis-opengl PUBLIC optional-lite)
 if (WZ_DEBUG_GFX_API_LEAKS)
@@ -181,7 +196,7 @@ endif()
 
 if(WZ_ENABLE_BACKEND_VULKAN)
 	find_package(VulkanHeaders 290) # minimum supported version of the Vulkan headers is 290
-	set(_vulkanheaders_dl_gittag "vulkan-sdk-1.3.296.0")
+	set(_vulkanheaders_dl_gittag "vulkan-sdk-1.4.341.0")
 	if(NOT VulkanHeaders_FOUND AND (NOT WZ_DISABLE_FETCHCONTENT_GIT_CLONE))
 		# Fetch newer Vulkan headers (using FetchContent, which requires CMake 3.11+)
 		include(FetchContent)
@@ -288,32 +303,4 @@ else()
 
 	add_dependencies(ivis-opengl libjpeg-turbo-ext) # Ensure libjpeg-turbo builds first
 	target_link_libraries(ivis-opengl PRIVATE $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>)
-endif()
-
-if (CMAKE_CXX_STANDARD GREATER_EQUAL 20)
-	# Workaround for Apple requiring min macOS version 13.3 when C++20 is used.
-	# Temporarily require C++17 for ivis-opengl for all platforms, for the sake
-	# of uniformity.
-	set(cpp17_source_files
-		"3rdparty/vkh_renderpasscompat.cpp"
-		"3rdparty/vkh_info.cpp"
-		"gfx_api_vk.cpp"
-		"gfx_api.cpp"
-		"render_graph/compile.cpp"
-		"render_graph/layout_subresource.cpp"
-		"render_graph/layout_timeline.cpp"
-		"render_graph/read_scope.cpp"
-		"vk/frame_layout_tracker.cpp"
-		"vk/layout_key_builder.cpp"
-		"vk/layout_sync.cpp"
-		"vk/layout_translation.cpp"
-		"vk/pass_layout_key.cpp"
-		"vk/pre_pass_barrier_emitter.cpp"
-		"vk/render_pass_layout_cache.cpp"
-		"vk/screen_frame_coordinator.cpp"
-		"vk/screenshot_readback.cpp"
-		"vk/swapchain_presentation_state.cpp"
-		"vk/wsi_platform_policy.cpp"
-		"vk/transfer_recorder.cpp")
-	set_source_files_properties(${cpp17_source_files} PROPERTIES COMPILE_FLAGS "-std=c++17")
 endif()

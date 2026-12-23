@@ -46,7 +46,7 @@ static std::string gamFilePathFromMapFolderPath(const std::string& mapFolderPath
 {
 	// Remove any trailing slash(es) and append .gam on the end of the mapFolderPath
 	std::string gamFilePath = mapFolderPath;
-	while (!gamFilePath.empty() && strEndsWith(mapFolderPath, pathSeparator))
+	while (!gamFilePath.empty() && strEndsWith(gamFilePath, pathSeparator))
 	{
 		gamFilePath.pop_back();
 	}
@@ -498,7 +498,7 @@ optional<LevelDetails> loadLevelDetails_LEV(const std::string& levelFile, IOProv
 			}
 			else
 			{
-				debug(pCustomLogger, LOG_ERROR, "Unknown / unsupported license in .lev file: \"%s\"", license.c_str());
+				debug(pCustomLogger, LOG_ERROR, "Unknown / unsupported license in .lev file: \"%s\"", licenseIdentifier.c_str());
 			}
 		}
 	};
@@ -628,7 +628,7 @@ optional<LevelDetails> loadLevelDetails_JSON(const std::string& levelJsonFile, I
 			return nullopt;
 		}
 		details.type = typeOpt.value();
-		auto playersNum = mRoot.at("players").get<unsigned>();
+		auto playersNum = jsonGetIntegralOrThrow<unsigned>(mRoot.at("players"));
 		if (playersNum < 1 || playersNum > MAX_PLAYERS)
 		{
 			debug(pCustomLogger, LOG_ERROR, "Invalid \"players\" value: %u", playersNum);
@@ -985,17 +985,17 @@ static optional<GamInfo> loadGamFile_JSON(const std::string& filePath, IOProvide
 
 	try {
 		// Get required properties
-		version = mRoot.at("version").get<uint32_t>();
+		version = jsonGetIntegralOrThrow<uint32_t>(mRoot.at("version"));
 		if (version < 7)
 		{
 			debug(pCustomLogger, LOG_WARNING, "Unexpected gam.json version (%" PRIu32 ") in: %s", version, filePath.c_str());
 		}
-		gamInfo.gameTime = mRoot.at("gameTime").get<uint32_t>();
-		gamInfo.GameType = mRoot.at("GameType").get<uint32_t>();
-		gamInfo.ScrollMinX = mRoot.at("ScrollMinX").get<int32_t>();
-		gamInfo.ScrollMinY = mRoot.at("ScrollMinY").get<int32_t>();
-		gamInfo.ScrollMaxX = mRoot.at("ScrollMaxX").get<uint32_t>();
-		gamInfo.ScrollMaxY = mRoot.at("ScrollMaxY").get<uint32_t>();
+		gamInfo.gameTime = jsonGetIntegralOrThrow<uint32_t>(mRoot.at("gameTime"));
+		gamInfo.GameType = jsonGetIntegralOrThrow<uint32_t>(mRoot.at("GameType"));
+		gamInfo.ScrollMinX = jsonGetIntegralOrThrow<int32_t>(mRoot.at("ScrollMinX"));
+		gamInfo.ScrollMinY = jsonGetIntegralOrThrow<int32_t>(mRoot.at("ScrollMinY"));
+		gamInfo.ScrollMaxX = jsonGetIntegralOrThrow<uint32_t>(mRoot.at("ScrollMaxX"));
+		gamInfo.ScrollMaxY = jsonGetIntegralOrThrow<uint32_t>(mRoot.at("ScrollMaxY"));
 		auto levelNameStr = mRoot.at("levelName").get<std::string>();
 		strncpy(gamInfo.levelName, levelNameStr.c_str(), OLD_MAX_LEVEL_SIZE - 1);
 		gamInfo.levelName[OLD_MAX_LEVEL_SIZE - 1] = '\0';
@@ -1632,7 +1632,7 @@ bool MapPackage::isScriptGeneratedMap() const
 
 // Get the map data
 // Returns nullptr if the loading failed
-std::shared_ptr<Map> MapPackage::loadMap(uint32_t seed, std::shared_ptr<LoggingProtocol> logger /*= nullptr*/)
+std::shared_ptr<Map> MapPackage::loadMap(uint32_t seed, std::shared_ptr<LoggingProtocol> logger /*= nullptr*/, const StopCheck& shouldStop /*= nullptr*/)
 {
 	if (m_loadedMap)
 	{
@@ -1650,7 +1650,7 @@ std::shared_ptr<Map> MapPackage::loadMap(uint32_t seed, std::shared_ptr<LoggingP
 				debug(logger.get(), LOG_ERROR, "Map has a script generation seed (so supposedly script-generated), but flag for wasScriptGenerated is false??");
 				return nullptr;
 			}
-			return m_loadedMap->generateFromExistingScriptMap(seed, std::move(logger));
+			return m_loadedMap->generateFromExistingScriptMap(seed, std::move(logger), shouldStop);
 		}
 	}
 	else
@@ -1665,7 +1665,7 @@ std::shared_ptr<Map> MapPackage::loadMap(uint32_t seed, std::shared_ptr<LoggingP
 	}
 
 	std::string fullPathToMapFolder = m_mapIO->pathJoin(m_pathToMapPackage, m_levelDetails.mapFolderPath);
-	m_loadedMap = Map::loadFromPath(fullPathToMapFolder, m_levelDetails.type, m_levelDetails.players, seed, std::move(logger), m_mapIO);
+	m_loadedMap = Map::loadFromPath(fullPathToMapFolder, m_levelDetails.type, m_levelDetails.players, seed, std::move(logger), m_mapIO, shouldStop);
 	return m_loadedMap;
 }
 

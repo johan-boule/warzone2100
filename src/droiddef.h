@@ -187,7 +187,7 @@ struct DROID : public BASE_OBJECT
 	/* Action data */
 	DROID_ACTION    action;
 	Vector2i        actionPos;
-	BASE_OBJECT    *psActionTarget[MAX_WEAPONS] = {}; ///< Action target object
+	BASE_OBJECT    *psActionTarget[MAX_WEAPONS] = {}; ///< Action target object. NOTE: Set a non-null target through setDroidActionTarget() (see gridNoTargetCandidates()).
 	UDWORD			lastCheckNearestTargetFailed[MAX_WEAPONS] = {};	///< Set to the last gameTime that aiBestNearestTarget was called on for each weapon slot for this droid (and failed) - compare only == / != gameTime
 	UDWORD          actionStarted;                  ///< Game time action started
 	UDWORD          actionPoints;                   ///< number of points done by action since start
@@ -207,6 +207,19 @@ struct DROID : public BASE_OBJECT
 	int32_t			visOriginBand = INT32_MIN;
 	/* repair data */
 	uint16_t		underRepair;					///< Number of other droids / structures currently repairing this unit (does not include self-repair tech)
+	/// What steering's estimateObstacleVelocity() last worked out for this droid as an obstacle, with the inputs
+	/// it was worked out from. Not saved.
+	struct ObstacleVelocityMemo
+	{
+		Vector2i pos = Vector2i(0, 0);
+		Vector2i target = Vector2i(0, 0);
+		int speed = 0;
+		unsigned maxSpeed = 0;
+		uint16_t moveDir = 0;
+		Vector2i velocity = Vector2i(0, 0);
+		bool valid = false;
+	};
+	mutable ObstacleVelocityMemo obstacleVelocityMemo;
 };
 
 #endif // __INCLUDED_DROIDDEF_H__

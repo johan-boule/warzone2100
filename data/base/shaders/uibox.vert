@@ -13,6 +13,12 @@ layout(std140) uniform cbuffer {
 	float gradientExponent;
 	float borderWidth;
 	float edgeSoftness;
+	float dashLength;
+	float dashGap;
+	float shapeMode;
+	float shapeSoften;
+	float shapePadding;
+	vec4 clipFade;
 };
 
 #if (!defined(GL_ES) && (__VERSION__ >= 130)) || (defined(GL_ES) && (__VERSION__ >= 300))

@@ -38,18 +38,6 @@ The coloured areas are the points in the ranges (note that each range also conta
 outside the rectangles). The orange points are the search results.
 */
 
-// Expands bit pattern abcd efgh to 0a0b 0c0d 0e0f 0g0h
-static uint64_t expand(uint32_t x)
-{
-	uint64_t r = x;
-	r = (r | r << 16) & 0x0000FFFF0000FFFFULL;
-	r = (r | r << 8)  & 0x00FF00FF00FF00FFULL;
-	r = (r | r << 4)  & 0x0F0F0F0F0F0F0F0FULL;
-	r = (r | r << 2)  & 0x3333333333333333ULL;
-	r = (r | r << 1)  & 0x5555555555555555ULL;
-	return r;
-}
-
 // Returns v with highest set bit and all higher bits set, and all following bits 0. Example: 0000 0110 1001 1100 -> 1111 1100 0000 0000.
 static uint32_t findSplit(uint32_t v)
 {
@@ -59,22 +47,6 @@ static uint32_t findSplit(uint32_t v)
 	v |= v >> 8;
 	v |= v >> 16;
 	return ~(v >> 1);
-}
-
-static uint64_t expandX(int32_t x)
-{
-	return expand(x + 0x80000000u) << 1;
-}
-
-static uint64_t expandY(int32_t y)
-{
-	return expand(y + 0x80000000u);
-}
-
-// Interleaves x and y, but after adding 0x80000000u to both, to make their ranges unsigned.
-static uint64_t interleave(int32_t x, int32_t y)
-{
-	return expandX(x) | expandY(y);
 }
 
 void PointTree::insert(void *pointData, int32_t x, int32_t y)
@@ -94,7 +66,55 @@ static bool pointTreeSortFunction(std::pair<uint64_t, void *> const &a, std::pai
 
 void PointTree::sort()
 {
-	std::stable_sort(points.begin(), points.end(), pointTreeSortFunction);  // Stable sort to avoid unspecified behaviour when two objects are in exactly the same place.
+	// Sort by key alone (not by pointer address), keeping points with equal keys (objects in exactly the same
+	// place) in insertion order. A least significant digit radix sort is stable, so the order is std::stable_sort's.
+	const size_t n = points.size();
+	if (n < 2)
+	{
+		return;
+	}
+	// All the passes' histograms in one read of the keys.
+	for (auto &counts : sortCounts)
+	{
+		counts.fill(0);
+	}
+	for (const Point &point : points)
+	{
+		const uint64_t key = point.first;
+		for (unsigned pass = 0; pass < SORT_PASSES; ++pass)
+		{
+			++sortCounts[pass][(key >> (pass * SORT_DIGIT_BITS)) & (SORT_BUCKETS - 1)];
+		}
+	}
+
+	sortScratch.resize(n);
+	Point *src = points.data();
+	Point *dst = sortScratch.data();
+	for (unsigned pass = 0; pass < SORT_PASSES; ++pass)
+	{
+		const unsigned shift = pass * SORT_DIGIT_BITS;
+		auto &counts = sortCounts[pass];
+		if (counts[(src[0].first >> shift) & (SORT_BUCKETS - 1)] == n)
+		{
+			continue;  // Every key has the same digit here (on a map, most of the high bits), so the pass would move nothing.
+		}
+		uint32_t start = 0;
+		for (uint32_t &count : counts)
+		{
+			const uint32_t bucketSize = count;
+			count = start;
+			start += bucketSize;
+		}
+		for (size_t i = 0; i < n; ++i)
+		{
+			dst[counts[(src[i].first >> shift) & (SORT_BUCKETS - 1)]++] = src[i];  // In order within a bucket: stable.
+		}
+		std::swap(src, dst);
+	}
+	if (src != points.data())
+	{
+		points.swap(sortScratch);  // The sorted points are in the other buffer.
+	}
 }
 
 //#define DUMP_IMAGE  // All x and y coordinates must be in range -500 to 499, if dumping an image.
@@ -128,7 +148,7 @@ static unsigned current(std::vector<unsigned> *filterData, unsigned i)
 	return ret;
 }
 
-template<bool IsFiltered>
+template<bool IsFiltered, bool RecordKeys>
 PointTree::ResultVector &PointTree::queryMaybeFilter(Filter *filter, int32_t minXo, int32_t minYo, int32_t maxXo, int32_t maxYo)
 {
 	std::vector<unsigned> *filterData = IsFiltered ? &filter->data : nullptr;
@@ -227,9 +247,13 @@ PointTree::ResultVector &PointTree::queryMaybeFilter(Filter *filter, int32_t min
 	}
 
 	lastQueryResults.clear();
-	if (IsFiltered)
+	if constexpr (IsFiltered)
 	{
 		lastFilteredQueryIndices.clear();
+	}
+	if constexpr (RecordKeys)
+	{
+		lastQueryKeys.clear();
 	}
 	for (int r = 0; r != numRanges; ++r)
 	{
@@ -244,9 +268,13 @@ PointTree::ResultVector &PointTree::queryMaybeFilter(Filter *filter, int32_t min
 			if (px >= minX && px <= maxX && py >= minY && py <= maxY)  // Only add point if it's at least in the desired square.
 			{
 				lastQueryResults.push_back(points[i].second);
-				if (IsFiltered)
+				if constexpr (IsFiltered)
 				{
 					lastFilteredQueryIndices.push_back(i);
+				}
+				if constexpr (RecordKeys)
+				{
+					lastQueryKeys.push_back(points[i].first);
 				}
 #ifdef DUMP_IMAGE
 				if (doDump)
@@ -273,7 +301,7 @@ PointTree::ResultVector &PointTree::queryMaybeFilter(Filter *filter, int32_t min
 
 PointTree::ResultVector &PointTree::query(int32_t x, int32_t y, uint32_t x2, uint32_t y2)
 {
-	return queryMaybeFilter<false>(nullptr, x, y, x2, y2);
+	return queryMaybeFilter<false, false>(nullptr, x, y, x2, y2);
 }
 
 PointTree::ResultVector &PointTree::query(int32_t x, int32_t y, uint32_t radius)
@@ -282,7 +310,16 @@ PointTree::ResultVector &PointTree::query(int32_t x, int32_t y, uint32_t radius)
 	int32_t maxXo = x + radius;
 	int32_t minYo = y - radius;
 	int32_t maxYo = y + radius;
-	return queryMaybeFilter<false>(nullptr, minXo, minYo, maxXo, maxYo);
+	return queryMaybeFilter<false, false>(nullptr, minXo, minYo, maxXo, maxYo);
+}
+
+PointTree::ResultVector &PointTree::queryWithKeys(int32_t x, int32_t y, uint32_t radius)
+{
+	int32_t minXo = x - radius;
+	int32_t maxXo = x + radius;
+	int32_t minYo = y - radius;
+	int32_t maxYo = y + radius;
+	return queryMaybeFilter<false, true>(nullptr, minXo, minYo, maxXo, maxYo);
 }
 
 PointTree::ResultVector &PointTree::query(Filter &filter, int32_t x, int32_t y, uint32_t radius)
@@ -291,5 +328,5 @@ PointTree::ResultVector &PointTree::query(Filter &filter, int32_t x, int32_t y, 
 	int32_t maxXo = x + radius;
 	int32_t minYo = y - radius;
 	int32_t maxYo = y + radius;
-	return queryMaybeFilter<true>(&filter, minXo, minYo, maxXo, maxYo);
+	return queryMaybeFilter<true, false>(&filter, minXo, minYo, maxXo, maxYo);
 }

@@ -47,6 +47,17 @@
 namespace steering
 {
 
+/// The objects within OBSTACLE_SCAN_RADIUS of the droid, as a gridSubQuery() of the caller's ctx.nearbyObjects
+/// query when it provides one, otherwise a grid query.
+static GridQuery obstaclesNear(const SteeringContext& ctx)
+{
+	if (ctx.nearbyObjects != nullptr)
+	{
+		return gridSubQuery(ctx.nearbyObjects(ctx.droid), ctx.currentPos.x, ctx.currentPos.y, CollisionAvoidanceBehavior::OBSTACLE_SCAN_RADIUS);
+	}
+	return gridStartIterate(ctx.currentPos.x, ctx.currentPos.y, CollisionAvoidanceBehavior::OBSTACLE_SCAN_RADIUS);
+}
+
 SteeringForce CollisionAvoidanceBehavior::calculate(const SteeringContext& ctx)
 {
 	WZ_PERF_SCOPE(T_steeringScan);
@@ -68,11 +79,14 @@ SteeringForce CollisionAvoidanceBehavior::calculate(const SteeringContext& ctx)
 	const bool parkedStationary = pathfindingParkedObstacleEnabled()
 	                              && !(pathfindingCorridorLanesEnabled() && corridorLaneTarget(gameWorld, ctx.droid, laneTarget));
 
-	// Scan nearby objects for obstacles
-	for (BASE_OBJECT* obj : gridStartIterate(ctx.currentPos.x, ctx.currentPos.y, OBSTACLE_SCAN_RADIUS))
+	const bool ourDroidIsVtol = ctx.droid->isVtol();
+
+	// Scan nearby objects for obstacles. Each adds to three running totals, and what it adds depends only on the
+	// obstacle and ctx, so their order doesn't matter (gridSubQuery() doesn't promise one).
+	for (BASE_OBJECT* obj : obstaclesNear(ctx))
 	{
 		// Skip invalid obstacles
-		if (!isValidObstacle(obj, ctx.droid))
+		if (!isValidObstacle(obj, ctx.droid, ourDroidIsVtol))
 		{
 			continue;
 		}
@@ -83,40 +97,56 @@ SteeringForce CollisionAvoidanceBehavior::calculate(const SteeringContext& ctx)
 			continue;
 		}
 
-		// Get obstacle properties
-		PROPULSION_STATS* obstaclePropStats = obstacle->getPropulsionStats();
-		int32_t obstacleRadius = moveObjRadius(obstacle);
-		int32_t combinedRadius = ctx.radius + obstacleRadius;
-
-		// Estimate obstacle velocity
-		Vector2i obstacleVel = estimateObstacleVelocity(obstacle, parkedStationary);
-		// Find the guessed obstacle speed and direction, clamped to half our speed.
-		int32_t obstacleSpeedGuess = std::min(iHypot(obstacleVel), ctx.maxSpeed / 2);
-		uint16_t obstDirectionGuess = iAtan2(obstacleVel);
-
 		// Position of obstacle relative to us
 		Vector2i obstaclePos = obstacle->pos.xy();
 		Vector2i diff = obstaclePos - ctx.currentPos;
 
-		// Predict where the obstacle will be when we get close
-		int32_t distToObstacle = iHypot(diff);
-		// Find very approximate position of obstacle relative to us when we get close, based on our guesses.
-		int64_t predictionFactor = std::max(distToObstacle - combinedRadius * 2 / 3, 0) * obstacleSpeedGuess / ctx.maxSpeed;
-		Vector2i deltaDiff = iSinCosR(obstDirectionGuess, predictionFactor);
+		// Estimate obstacle velocity
+		Vector2i obstacleVel = estimateObstacleVelocity(obstacle, parkedStationary);
 
-		// Don't assume obstacle can go through blocking tiles
-		if (!fpathBlockingTile(gameWorld.map, map_coord(obstacle->pos.x + deltaDiff.x),
-		                       map_coord(obstacle->pos.y + deltaDiff.y),
-		                       obstaclePropStats->propulsionType))
+		int32_t combinedRadius;
+		if (obstacleVel.x == 0 && obstacleVel.y == 0)
 		{
-			diff += deltaDiff;
+			// A stationary obstacle gets no prediction: the path below would leave diff unchanged, so the
+			// behind-us test can run before anything else is derived.
+			if (dot(diff, toTarget) < 0)
+			{
+				// Object is behind us relative to target
+				continue;
+			}
+			combinedRadius = ctx.radius + moveObjRadius(obstacle);
 		}
-
-		// Check if obstacle is ahead of us (in direction of movement)
-		if (dot(diff, toTarget) < 0)
+		else
 		{
-			// Object is behind us relative to target
-			continue;
+			// Get obstacle properties
+			PROPULSION_STATS* obstaclePropStats = obstacle->getPropulsionStats();
+			int32_t obstacleRadius = moveObjRadius(obstacle);
+			combinedRadius = ctx.radius + obstacleRadius;
+
+			// Find the guessed obstacle speed and direction, clamped to half our speed.
+			int32_t obstacleSpeedGuess = std::min(iHypot(obstacleVel), ctx.maxSpeed / 2);
+			uint16_t obstDirectionGuess = iAtan2(obstacleVel);
+
+			// Predict where the obstacle will be when we get close
+			int32_t distToObstacle = iHypot(diff);
+			// Find very approximate position of obstacle relative to us when we get close, based on our guesses.
+			int64_t predictionFactor = std::max(distToObstacle - combinedRadius * 2 / 3, 0) * obstacleSpeedGuess / ctx.maxSpeed;
+			Vector2i deltaDiff = iSinCosR(obstDirectionGuess, predictionFactor);
+
+			// Don't assume obstacle can go through blocking tiles
+			if (!fpathBlockingTile(gameWorld.map, map_coord(obstacle->pos.x + deltaDiff.x),
+			                       map_coord(obstacle->pos.y + deltaDiff.y),
+			                       obstaclePropStats->propulsionType))
+			{
+				diff += deltaDiff;
+			}
+
+			// Check if obstacle is ahead of us (in direction of movement)
+			if (dot(diff, toTarget) < 0)
+			{
+				// Object is behind us relative to target
+				continue;
+			}
 		}
 
 		// Calculate distance metrics
@@ -186,26 +216,42 @@ Vector2i CollisionAvoidanceBehavior::estimateObstacleVelocity(const DROID* obsta
 		return Vector2i(0, 0);
 	}
 
+	// The estimate depends only on these inputs.
+	const Vector2i obstaclePos = obstacle->pos.xy();
+	const unsigned propMaxSpeed = obstacle->getPropulsionStats()->maxSpeed;
+	DROID::ObstacleVelocityMemo &memo = obstacle->obstacleVelocityMemo;
+	if (memo.valid && memo.pos == obstaclePos && memo.target == obstacle->sMove.target && memo.speed == obstacle->sMove.speed
+	    && memo.moveDir == obstacle->sMove.moveDir && memo.maxSpeed == propMaxSpeed)
+	{
+		return memo.velocity;
+	}
+
 	// Velocity guess 1: Guess the velocity the droid is actually moving at.
 	Vector2i velocityGuess1 = iSinCosR(obstacle->sMove.moveDir, obstacle->sMove.speed);
 
 	// Velocity guess 2: Guess the velocity the droid wants to move at.
-	Vector2i obstaclePos = obstacle->pos.xy();
 	Vector2i targetDiff = obstacle->sMove.target - obstaclePos;
 	int32_t targetDist = iHypot(targetDiff);
 
-	const PROPULSION_STATS* propStats = obstacle->getPropulsionStats();
-	int32_t maxSpeed = propStats->maxSpeed;
+	int32_t maxSpeed = propMaxSpeed;
 
 	// Scale intended speed by distance (slower when close to target)
 	int32_t intendedSpeed = maxSpeed * std::min(targetDist, OBSTACLE_SCAN_RADIUS) / OBSTACLE_SCAN_RADIUS;
 	Vector2i velocityGuess2 = iSinCosR(iAtan2(targetDiff), intendedSpeed);
 
 	// Average the two guesses
-	return (velocityGuess1 + velocityGuess2) / 2;
+	const Vector2i velocity = (velocityGuess1 + velocityGuess2) / 2;
+	memo.pos = obstaclePos;
+	memo.target = obstacle->sMove.target;
+	memo.speed = obstacle->sMove.speed;
+	memo.moveDir = obstacle->sMove.moveDir;
+	memo.maxSpeed = propMaxSpeed;
+	memo.velocity = velocity;
+	memo.valid = true;
+	return velocity;
 }
 
-bool CollisionAvoidanceBehavior::isValidObstacle(const BASE_OBJECT* obj, const DROID* ourDroid)
+bool CollisionAvoidanceBehavior::isValidObstacle(const BASE_OBJECT* obj, const DROID* ourDroid, bool ourDroidIsVtol)
 {
 	// Skip ourselves
 	if (obj == static_cast<const BASE_OBJECT*>(ourDroid))
@@ -221,7 +267,7 @@ bool CollisionAvoidanceBehavior::isValidObstacle(const BASE_OBJECT* obj, const D
 	}
 
 	// VTOL droids only avoid each other and don't affect ground droids
-	if (ourDroid->isVtol() != obstacle->isVtol())
+	if (ourDroidIsVtol != obstacle->isVtol())
 	{
 		return false;
 	}

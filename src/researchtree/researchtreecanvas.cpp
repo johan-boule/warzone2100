@@ -31,6 +31,7 @@
 #include "researchtreecanvas.h"
 
 #include "lib/framework/input.h"
+#include "lib/framework/touch_input.h"
 #include "lib/framework/gamepad_input.h"
 #include "lib/framework/math_ext.h" // for M_PI on MSVC
 #include "lib/gamelib/gtime.h"
@@ -1747,6 +1748,12 @@ void WzResearchTreeCanvas::highlightLost()
 	}
 }
 
+void WzResearchTreeCanvas::pressCancelled(WIDGET_KEY)
+{
+	m_dragMoved = false;
+	highlightLost();
+}
+
 // The triggers zoom, left out and right in - as they do to the camera in-game
 void WzResearchTreeCanvas::applyGamepadZoom()
 {
@@ -1778,30 +1785,29 @@ void WzResearchTreeCanvas::applyGamepadZoom()
 }
 
 // Consume gesture input when the research tree is up, so that it (a) handles it and (b) doesn't leave it for the game world
-void WzResearchTreeCanvas::applyGestureInput()
+void WzResearchTreeCanvas::touchTransform(const TouchTransformUpdate &update)
 {
 	bool moved = false;
-
-	if (auto scale = consumePinchGestureScaleUpdate())
+	const TouchTransform &t = update.transform;
+	if (t.scale != 1.f && t.scale > 0.f)
 	{
 		const float before = m_zoom;
-		m_zoom = std::clamp(m_zoom * scale.value(), minimumZoom(), ZOOM_MAX);
+		m_zoom = std::clamp(m_zoom * t.scale, minimumZoom(), ZOOM_MAX);
 		if (m_zoom != before)
 		{
-			// The middle of the view, since the gesture carries a scale but no center point
-			const Vector2f center(static_cast<float>(width()) / 2.f, static_cast<float>(height()) / 2.f);
-			m_pan += Vector2f(center.x / before - center.x / m_zoom, center.y / before - center.y / m_zoom);
+			// The point between the fingers (or under the pointer, for a trackpad) stays where it is
+			const float fx = (update.fromTouchscreen) ? t.focalX : static_cast<float>(mouseX());
+			const float fy = (update.fromTouchscreen) ? t.focalY : static_cast<float>(mouseY());
+			const Vector2f focal(fx - static_cast<float>(screenPosX()), fy - static_cast<float>(screenPosY()));
+			m_pan += Vector2f(focal.x / before - focal.x / m_zoom, focal.y / before - focal.y / m_zoom);
 			moved = true;
 		}
 	}
 
-	if (auto delta = consumePanGestureDeltaUpdate())
+	if (update.fromTouchscreen && (t.translateX != 0.f || t.translateY != 0.f))
 	{
-		if (delta.value().deltaX != 0.f || delta.value().deltaY != 0.f)
-		{
-			m_pan -= Vector2f(delta.value().deltaX / m_zoom, delta.value().deltaY / m_zoom);
-			moved = true;
-		}
+		m_pan -= Vector2f(t.translateX / m_zoom, t.translateY / m_zoom);
+		moved = true;
 	}
 
 	if (!moved)
@@ -1818,7 +1824,6 @@ void WzResearchTreeCanvas::applyGestureInput()
 void WzResearchTreeCanvas::run(W_CONTEXT *psContext)
 {
 	applyGamepadZoom();
-	applyGestureInput();
 	tickLabels();
 	tickState();
 
@@ -1995,7 +2000,7 @@ void WzResearchTreeCanvas::openDetail(TreePick pick, bool pinned, const std::sha
 		return;
 	}
 	// No more than half the canvas height
-	contents->setMaxHeight(std::min<int32_t>(WzResearchDetailContents::MAX_PANEL_HEIGHT, height() / 2));
+	contents->setMaxHeight(std::min<int32_t>(DetailPanelContents::MAX_PANEL_HEIGHT, height() / 2));
 
 	// Park an empty widget over the node so the popover has something to anchor to,
 	// since it aligns to a widget (and a node is only a rectangle).
@@ -2124,27 +2129,14 @@ void WzResearchTreeCanvas::display(int xOffset, int yOffset)
 	// path is a good deal, so laying it down once in black first helps keeps it legible
 	// without a box. Cut to the room it has.
 	const auto renderNamed = [&view](WzCachedText& text, int textX, int textY, PIELIGHT color, int room) {
-		int shown = room;
-		const bool truncated = text.getTextWidth() > room;
-		if (truncated)
-		{
-			shown -= iV_GetEllipsisWidth(text.getFontID()) + 2;
-		}
-		if (shown <= 0)
+		if (room <= 0)
 		{
 			return;
 		}
+		text->setText(text.getText(), text.getFontID(), room);
 		PIELIGHT shade = pal_RGBA(0, 0, 0, static_cast<uint8_t>(static_cast<float>(color.byte.a) * 0.7f));
-		text->renderClipped(Vector2f(static_cast<float>(textX) + 1.f, static_cast<float>(textY) + 1.f), shade, view, shown);
-		text->renderClipped(Vector2f(textX, textY), color, view, shown);
-		if (truncated)
-		{
-			const Vector2f at(static_cast<float>(textX + shown + 2), static_cast<float>(textY));
-			if (at.x >= static_cast<float>(view.x()) && at.x <= static_cast<float>(view.x() + view.width()))
-			{
-				iV_DrawEllipsis(text.getFontID(), at, color);
-			}
-		}
+		text->renderClipped(Vector2f(static_cast<float>(textX) + 1.f, static_cast<float>(textY) + 1.f), shade, view);
+		text->renderClipped(Vector2f(textX, textY), color, view);
 	};
 
 	for (const auto unit : m_visibleUnits)

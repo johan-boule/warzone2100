@@ -110,6 +110,10 @@ const std::vector<std::tuple<uint32_t, const char*>> optionalInstanceExtensions 
 #if defined(VK_EXT_layer_settings)
 	, { VK_NOT_PROMOTED_TO_CORE_YET , VK_EXT_LAYER_SETTINGS_EXTENSION_NAME}
 #endif
+#if WZ_VK_PRESENT_TIMING_EXT
+	// surface support for VK_EXT_present_timing
+	, { VK_NOT_PROMOTED_TO_CORE_YET , VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME }
+#endif
 };
 
 const std::vector<const char*> deviceExtensions = {
@@ -120,6 +124,11 @@ const std::vector<const char*> optionalDeviceExtensions = {
 	VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
 	VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,
 	VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, // when presented frames reach the display, for frame pacing
+#if WZ_VK_PRESENT_TIMING_EXT
+	VK_EXT_PRESENT_TIMING_EXTENSION_NAME, // presentation timing, preferred (enabled only with its dependencies)
+	VK_KHR_PRESENT_ID_2_EXTENSION_NAME,
+	VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
+#endif
 	"VK_KHR_portability_subset" // According to VUID-VkDeviceCreateInfo-pProperties-04451, if device supports this extension it *must* be enabled
 };
 
@@ -370,7 +379,9 @@ QueueFamilyIndices findQueueFamilies(const vk::PhysicalDevice &device, const vk:
 	uint32_t i = 0;
 	for (const auto& queueFamily : queueFamilies)
 	{
-		if (queueFamily.queueCount > 0 && (queueFamily.queueFlags & vk::QueueFlagBits::eGraphics))
+		if (queueFamily.queueCount > 0
+			&& (queueFamily.queueFlags & vk::QueueFlagBits::eGraphics)
+			&& (queueFamily.queueFlags & vk::QueueFlagBits::eCompute))
 		{
 			indices.graphicsFamily = i;
 		}
@@ -867,6 +878,7 @@ perFrameResources_t::perFrameResources_t(vk::Device& _dev, const VmaAllocator& a
 {
 	combinedImageSamplerDescriptorPools.push_back(createNewDescriptorPool(vk::DescriptorType::eCombinedImageSampler, descriptorPoolMaxSetsDefault, descriptorPoolSizeDescriptorCountDefault));
 	uniformDynamicDescriptorPools.push_back(createNewDescriptorPool(vk::DescriptorType::eUniformBufferDynamic, descriptorPoolMaxSetsDefault, descriptorPoolSizeDescriptorCountDefault));
+	storageImageDescriptorPools.push_back(createNewDescriptorPool(vk::DescriptorType::eStorageImage, descriptorPoolMaxSetsDefault, descriptorPoolSizeDescriptorCountDefault));
 
 	pool = dev.createCommandPool(
 		vk::CommandPoolCreateInfo()
@@ -902,6 +914,12 @@ perFrameResources_t::DescriptorPoolDetails perFrameResources_t::createNewDescrip
 	if (type == vk::DescriptorType::eCombinedImageSampler)
 	{
 		poolSizes.emplace_back(vk::DescriptorType::eStorageBuffer, maxSets * 2);
+	}
+	else if (type == vk::DescriptorType::eStorageImage)
+	{
+		// A compute resource set mixes sampled images, storage images, and storage buffers.
+		poolSizes.emplace_back(vk::DescriptorType::eCombinedImageSampler, descriptorCount);
+		poolSizes.emplace_back(vk::DescriptorType::eStorageBuffer, descriptorCount);
 	}
 
 	return DescriptorPoolDetails(dev.createDescriptorPool(vk::DescriptorPoolCreateInfo()
@@ -1035,6 +1053,9 @@ vk::DescriptorPool perFrameResources_t::getDescriptorPool(uint32_t numSets, vk::
 		case vk::DescriptorType::eUniformBufferDynamic:
 			pPools = &uniformDynamicDescriptorPools;
 			break;
+		case vk::DescriptorType::eStorageImage:
+			pPools = &storageImageDescriptorPools;
+			break;
 		default:
 			debug(LOG_FATAL, "Invalid descriptor type: %s", vk::to_string(descriptorType).c_str());
 			return vk::DescriptorPool();
@@ -1104,6 +1125,11 @@ void perFrameResources_t::clean()
 		delete old_pso;
 	}
 	pso_to_delete.clear();
+	for (auto old_pso : compute_pso_to_delete)
+	{
+		delete old_pso;
+	}
+	compute_pso_to_delete.clear();
 }
 
 perFrameResources_t::~perFrameResources_t()
@@ -1114,6 +1140,10 @@ perFrameResources_t::~perFrameResources_t()
 		dev.destroyDescriptorPool(descriptorPoolDetails.poolHandle, nullptr, *pVkDynLoader);
 	}
 	for (const auto& descriptorPoolDetails : uniformDynamicDescriptorPools.pools)
+	{
+		dev.destroyDescriptorPool(descriptorPoolDetails.poolHandle, nullptr, *pVkDynLoader);
+	}
+	for (const auto& descriptorPoolDetails : storageImageDescriptorPools.pools)
 	{
 		dev.destroyDescriptorPool(descriptorPoolDetails.poolHandle, nullptr, *pVkDynLoader);
 	}
@@ -1137,6 +1167,7 @@ void perFrameResources_t::resetDescriptorPools()
 {
 	combinedImageSamplerDescriptorPools.reset(dev, *pVkDynLoader);
 	uniformDynamicDescriptorPools.reset(dev, *pVkDynLoader);
+	storageImageDescriptorPools.reset(dev, *pVkDynLoader);
 }
 
 perFrameResources_t& buffering_mechanism::get_current_resources()
@@ -1656,7 +1687,7 @@ vk::BorderColor VkPSO::to_vk(gfx_api::border_color border)
 	return vk::BorderColor::eFloatTransparentBlack;
 }
 
-vk::SamplerCreateInfo VkPSO::to_vk(const gfx_api::sampler_type& type, const gfx_api::pixel_format_target& target, gfx_api::border_color border)
+vk::SamplerCreateInfo VkPSO::to_vk(const gfx_api::sampler_type& type, const gfx_api::pixel_format_target& target, gfx_api::border_color border, float maxSamplerAnisotropy)
 {
 	switch (type)
 	{
@@ -1671,6 +1702,21 @@ vk::SamplerCreateInfo VkPSO::to_vk(const gfx_api::sampler_type& type, const gfx_
 			.setAddressModeU(vk::SamplerAddressMode::eClampToEdge)
 			.setAddressModeV(vk::SamplerAddressMode::eClampToEdge)
 			.setAddressModeW(vk::SamplerAddressMode::eClampToEdge);
+	case gfx_api::sampler_type::bilinear_mip_clamped:
+		return vk::SamplerCreateInfo()
+			.setMinFilter(vk::Filter::eLinear)
+			.setMagFilter(vk::Filter::eLinear)
+			.setMipmapMode(vk::SamplerMipmapMode::eNearest)
+			.setAddressModeU(vk::SamplerAddressMode::eClampToEdge)
+			.setAddressModeV(vk::SamplerAddressMode::eClampToEdge)
+			.setAddressModeW(vk::SamplerAddressMode::eClampToEdge)
+			.setMinLod(0.f)
+			.setMaxLod(VK_LOD_CLAMP_NONE)
+			.setMaxAnisotropy(1.f)
+			.setBorderColor(vk::BorderColor::eFloatTransparentBlack)
+			.setUnnormalizedCoordinates(false)
+			.setCompareEnable(false)
+			.setCompareOp(vk::CompareOp::eNever);
 	case gfx_api::sampler_type::bilinear_repeat:
 		return vk::SamplerCreateInfo()
 			.setMinFilter(vk::Filter::eLinear)
@@ -1688,7 +1734,7 @@ vk::SamplerCreateInfo VkPSO::to_vk(const gfx_api::sampler_type& type, const gfx_
 			.setMinFilter(vk::Filter::eLinear)
 			.setMagFilter(vk::Filter::eLinear)
 			.setMipmapMode(vk::SamplerMipmapMode::eLinear)
-			.setMaxAnisotropy(std::min<float>(16.f, root->physDeviceProps.limits.maxSamplerAnisotropy))
+			.setMaxAnisotropy(std::min<float>(16.f, maxSamplerAnisotropy))
 			.setAnisotropyEnable(true)
 			.setMinLod(0.f)
 			.setMaxLod(VK_LOD_CLAMP_NONE)
@@ -1703,7 +1749,7 @@ vk::SamplerCreateInfo VkPSO::to_vk(const gfx_api::sampler_type& type, const gfx_
 			.setMinFilter(vk::Filter::eLinear)
 			.setMagFilter(vk::Filter::eLinear)
 			.setMipmapMode(vk::SamplerMipmapMode::eLinear)
-			.setMaxAnisotropy(std::min<float>(16.f, root->physDeviceProps.limits.maxSamplerAnisotropy))
+			.setMaxAnisotropy(std::min<float>(16.f, maxSamplerAnisotropy))
 			.setAnisotropyEnable(true)
 			.setMinLod(0.f)
 			.setMaxLod(VK_LOD_CLAMP_NONE)
@@ -1713,6 +1759,7 @@ vk::SamplerCreateInfo VkPSO::to_vk(const gfx_api::sampler_type& type, const gfx_
 		return result;
 	}
 	case gfx_api::sampler_type::nearest_clamped:
+	case gfx_api::sampler_type::nearest_depth:
 		return vk::SamplerCreateInfo()
 			.setMinFilter(vk::Filter::eNearest)
 			.setMagFilter(vk::Filter::eNearest)
@@ -1846,6 +1893,7 @@ VkPSO::VkPSO(vk::Device _dev,
 		switch (stage)
 		{
 			case gfx_api::shader_stage::tessellation_evaluation: return vk::ShaderStageFlagBits::eTessellationEvaluation;
+			case gfx_api::shader_stage::compute: return vk::ShaderStageFlagBits::eCompute;
 			case gfx_api::shader_stage::fragment: break;
 		}
 		return vk::ShaderStageFlagBits::eFragment;
@@ -1855,7 +1903,7 @@ VkPSO::VkPSO(vk::Device _dev,
 	samplers.reserve(texture_desc.size());
 	for (const auto& texture : texture_desc)
 	{
-		samplers.emplace_back(dev.createSampler(to_vk(texture.sampler, texture.target, texture.border), nullptr, *pVkDynLoader));
+		samplers.emplace_back(dev.createSampler(to_vk(texture.sampler, texture.target, texture.border, root->physDeviceProps.limits.maxSamplerAnisotropy), nullptr, *pVkDynLoader));
 
 		textures_layout_desc.emplace_back(
 			vk::DescriptorSetLayoutBinding()
@@ -2016,6 +2064,11 @@ VkPSO::VkPSO(vk::Device _dev,
 		appendSpecializationConstant_uint32(4, static_cast<uint32_t>(root->shadowConstants.isPointLightPerPixelEnabled));
 		hasSpecializationConstant_PointLightConstants = true;
 	}
+	if (shaderInfo.spec_constants & gfx_api::spec_contact_shadows)
+	{
+		appendSpecializationConstant_uint32(5, static_cast<uint32_t>(root->shadowConstants.contactShadowsEnabled));
+		hasSpecializationConstant_ShadowConstants = true;
+	}
 	if (!specializationEntries.empty())
 	{
 		// the fragment stage is always last in pipelineStages
@@ -2102,6 +2155,8 @@ inline vk::BufferUsageFlags to_vk(const gfx_api::buffer::usage& usage)
 			return vk::BufferUsageFlagBits::eVertexBuffer;
 		case gfx_api::buffer::usage::index_buffer:
 			return vk::BufferUsageFlagBits::eIndexBuffer;
+		case gfx_api::buffer::usage::storage_buffer:
+			return vk::BufferUsageFlagBits::eStorageBuffer;
 	}
 	return vk::BufferUsageFlags(); // silence warning
 }
@@ -2189,14 +2244,21 @@ void VkBuf::update(const size_t & start, const size_t & size, const void * data,
 		// First upload this frame - add barrier to ensure that any reads/writes from prior frames are finished
 		const auto bufferMemoryBarrier_BeforeCopy = std::array<vk::BufferMemoryBarrier, 1> {
 			vk::BufferMemoryBarrier()
-				.setSrcAccessMask(vk::AccessFlagBits::eVertexAttributeRead | vk::AccessFlagBits::eTransferWrite)
+				.setSrcAccessMask(vk::AccessFlagBits::eVertexAttributeRead
+					| vk::AccessFlagBits::eTransferWrite
+					| vk::AccessFlagBits::eShaderRead
+					| vk::AccessFlagBits::eShaderWrite)
 				.setDstAccessMask(vk::AccessFlagBits::eTransferWrite)
 				.setBuffer(object)
 				.setOffset(0)
 				.setSize(vk::WholeSize)
 		};
 
-		transfer.pipelineBarrier(vk::PipelineStageFlagBits::eVertexInput | vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+		transfer.pipelineBarrier(
+			vk::PipelineStageFlagBits::eVertexInput
+				| vk::PipelineStageFlagBits::eTransfer
+				| vk::PipelineStageFlagBits::eComputeShader,
+			vk::PipelineStageFlagBits::eTransfer,
 			vk::DependencyFlags(), nullptr, bufferMemoryBarrier_BeforeCopy, nullptr);
 	}
 	else
@@ -2204,14 +2266,18 @@ void VkBuf::update(const size_t & start, const size_t & size, const void * data,
 		// Same frame, same buffer — explicit transfer WAW barrier (sync2 validation).
 		const auto bufferMemoryBarrier_WAW = std::array<vk::BufferMemoryBarrier, 1> {
 			vk::BufferMemoryBarrier()
-				.setSrcAccessMask(vk::AccessFlagBits::eTransferWrite)
+				.setSrcAccessMask(vk::AccessFlagBits::eTransferWrite
+					| vk::AccessFlagBits::eShaderRead
+					| vk::AccessFlagBits::eShaderWrite)
 				.setDstAccessMask(vk::AccessFlagBits::eTransferWrite)
 				.setBuffer(object)
 				.setOffset(start)
 				.setSize(size)
 		};
 
-		transfer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+		transfer.pipelineBarrier(
+			vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader,
+			vk::PipelineStageFlagBits::eTransfer,
 			vk::DependencyFlags(), nullptr, bufferMemoryBarrier_WAW, nullptr);
 	}
 
@@ -2602,7 +2668,7 @@ size_t VkTexture::backend_internal_value() const
 
 // MARK: VkRenderedImage
 
-VkRenderedImage::VkRenderedImage(const VkRoot& root, size_t width, size_t height, vk::Format _imageFormat, const std::string& filename)
+VkRenderedImage::VkRenderedImage(const VkRoot& root, size_t width, size_t height, vk::Format _imageFormat, const std::string& filename, vk::ImageUsageFlags usage)
 	: dev(root.dev)
 	, imageFormat(_imageFormat)
 	, width(static_cast<uint32_t>(width))
@@ -2623,7 +2689,7 @@ VkRenderedImage::VkRenderedImage(const VkRoot& root, size_t width, size_t height
 	.setMipLevels(1)
 	.setTiling(vk::ImageTiling::eOptimal)
 	.setFormat(_imageFormat)
-	.setUsage(vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment)
+	.setUsage(usage)
 	.setInitialLayout(vk::ImageLayout::eUndefined)
 	.setSamples(vk::SampleCountFlagBits::e1)
 	.setSharingMode(vk::SharingMode::eExclusive);
@@ -2707,6 +2773,36 @@ void VkRenderedImage::destroy(vk::Device _dev, const VmaAllocator& allocator, co
 }
 
 void VkRenderedImage::bind() { }
+
+bool VkRenderedImage::upload(const size_t&, const iV_BaseImage&)
+{
+	return false;
+}
+
+bool VkRenderedImage::upload_sub(const size_t&, const size_t&, const size_t&, const iV_BaseImage&)
+{
+	return false;
+}
+
+unsigned VkRenderedImage::id()
+{
+	return 0;
+}
+
+gfx_api::texture2dDimensions VkRenderedImage::get_dimensions() const
+{
+	return { width, height };
+}
+
+bool VkRenderedImage::isDepthFormat() const
+{
+	return static_cast<bool>(vkImageAspectForFormat(imageFormat) & vk::ImageAspectFlagBits::eDepth);
+}
+
+bool VkAttachmentImage::isDepthFormat() const
+{
+	return static_cast<bool>(vkImageAspectForFormat(imageFormat) & vk::ImageAspectFlagBits::eDepth);
+}
 
 bool VkRenderedImage::isArray() const
 {
@@ -2999,6 +3095,10 @@ gfx_api::pipeline_state_object * VkRoot::build_pipeline(gfx_api::pipeline_state_
 	}
 
 	// build a pipeline, return an indirect VkPSOId (to enable rebuilding pipelines if needed)
+	if (!psoID.has_value() && !prewarmingPipelines)
+	{
+		reportPipelineBuiltOnFirstUse(createInfo, static_cast<size_t>(currentRenderPassId));
+	}
 	VkPSO* pipeline = nullptr;
 	try {
 		pipeline = new VkPSO(dev, physDeviceProps.limits, createInfo, currentRenderPass().rp, currentRenderPass().rp_compat_info, currentRenderPass().msaaSamples, vkDynLoader, *this);
@@ -3061,6 +3161,559 @@ gfx_api::pipeline_state_object * VkRoot::build_pipeline(gfx_api::pipeline_state_
 	}
 
 	return new VkPSOId(psoID.value(), false); // always return a new indirect reference
+}
+
+static vk::ImageView computeResourceImageView(gfx_api::abstract_texture* texture, bool storage, vk::ImageLayout& layout)
+{
+	layout = storage ? vk::ImageLayout::eGeneral : vk::ImageLayout::eShaderReadOnlyOptimal;
+	if (texture == nullptr)
+	{
+		return vk::ImageView();
+	}
+	const auto textureType = static_cast<VulkanBackendInternalTextureType>(texture->backend_internal_value());
+	switch (textureType)
+	{
+	case VulkanBackendInternalTextureType::Texture:
+		return static_cast<VkTexture*>(texture)->view.get();
+	case VulkanBackendInternalTextureType::TextureArray:
+		return static_cast<VkTextureArray*>(texture)->view.get();
+	case VulkanBackendInternalTextureType::RenderedImage:
+		return static_cast<VkRenderedImage*>(texture)->view.get();
+	case VulkanBackendInternalTextureType::DepthMap:
+		if (!storage)
+		{
+			layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+		}
+		return static_cast<VkDepthMapImage*>(texture)->view.get();
+	case VulkanBackendInternalTextureType::AttachmentImage:
+	{
+		const auto* attachmentImage = static_cast<VkAttachmentImage*>(texture);
+		if (!storage)
+		{
+			switch (attachmentImage->imageFormat)
+			{
+			case vk::Format::eD16Unorm:
+			case vk::Format::eX8D24UnormPack32:
+			case vk::Format::eD32Sfloat:
+			case vk::Format::eD16UnormS8Uint:
+			case vk::Format::eD24UnormS8Uint:
+			case vk::Format::eD32SfloatS8Uint:
+				layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+				break;
+			default:
+				break;
+			}
+		}
+		return attachmentImage->view;
+	}
+	default:
+		return vk::ImageView();
+	}
+}
+
+VkComputePSO::VkComputePSO(vk::Device _dev,
+	const vk::PhysicalDeviceLimits& limits,
+	const gfx_api::compute_pipeline_create_info& createInfo,
+	const WZ_vk::DispatchLoaderDynamic& _vkDynLoader,
+	const VkRoot& _root)
+	: dev(_dev)
+	, pVkDynLoader(&_vkDynLoader)
+	, root(&_root)
+	, uniformBlockTypes(createInfo.uniform_blocks)
+	, sampled(createInfo.sampled)
+	, storage_images(createInfo.storage_images)
+	, storage_buffers(createInfo.storage_buffers)
+{
+	const gfx_api::shader_program_desc& shaderInfo = gfx_api::shader_catalog(createInfo.shader_mode);
+	if (std::find(uniformBlockTypes.begin(), uniformBlockTypes.end(), std::type_index(typeid(gfx_api::PointLightsUniforms))) != uniformBlockTypes.end())
+	{
+		broken = true;
+		debug(LOG_ERROR, "Compute pipeline \"%s\" cannot use PointLightsUniforms", shaderInfo.friendly_name);
+		return;
+	}
+
+	const gfx_api::shader_local_size local = shaderInfo.local_size;
+	const uint64_t invocations = static_cast<uint64_t>(local.x) * local.y * local.z;
+	if (local.x == 0 || local.y == 0 || local.z == 0
+		|| local.x > limits.maxComputeWorkGroupSize[0]
+		|| local.y > limits.maxComputeWorkGroupSize[1]
+		|| local.z > limits.maxComputeWorkGroupSize[2]
+		|| invocations > limits.maxComputeWorkGroupInvocations)
+	{
+		broken = true;
+		debug(LOG_ERROR, "Compute local size %u,%u,%u for \"%s\" exceeds device limits (%u,%u,%u invocations %u)",
+			local.x, local.y, local.z, shaderInfo.friendly_name,
+			limits.maxComputeWorkGroupSize[0], limits.maxComputeWorkGroupSize[1], limits.maxComputeWorkGroupSize[2],
+			limits.maxComputeWorkGroupInvocations);
+		return;
+	}
+
+	std::vector<vk::DescriptorSetLayout> setLayouts;
+	for (size_t i = 0; i < createInfo.uniform_blocks.size(); ++i)
+	{
+		const auto binding = std::array<vk::DescriptorSetLayoutBinding, 1>{
+			vk::DescriptorSetLayoutBinding()
+				.setBinding(0)
+				.setDescriptorCount(1)
+				.setDescriptorType(vk::DescriptorType::eUniformBufferDynamic)
+				.setStageFlags(vk::ShaderStageFlagBits::eCompute)
+		};
+		auto setLayout = dev.createDescriptorSetLayout(
+			vk::DescriptorSetLayoutCreateInfo().setBindingCount(1).setPBindings(binding.data()),
+			nullptr, *pVkDynLoader);
+		cbuffer_set_layout.push_back(setLayout);
+		setLayouts.push_back(setLayout);
+	}
+
+	std::vector<vk::DescriptorSetLayoutBinding> resourceBindings;
+	std::vector<uint32_t> usedBindings;
+	const auto claimBinding = [&](uint32_t binding) -> bool {
+		if (std::find(usedBindings.begin(), usedBindings.end(), binding) != usedBindings.end())
+		{
+			ASSERT(false, "Compute resource binding %u is duplicated", binding);
+			debug(LOG_ERROR, "Compute resource binding %u is duplicated", binding);
+			return false;
+		}
+		usedBindings.push_back(binding);
+		return true;
+	};
+	samplers.reserve(sampled.size());
+	for (const auto& texture : sampled)
+	{
+		if (texture.id >= gfx_api::kMaxComputeSlotsPerKind)
+		{
+			broken = true;
+			debug(LOG_ERROR, "Compute sampled id %zu is out of range", texture.id);
+			return;
+		}
+		if (!claimBinding(static_cast<uint32_t>(texture.id)))
+		{
+			broken = true;
+			return;
+		}
+		samplers.emplace_back(dev.createSampler(VkPSO::to_vk(texture.sampler, texture.target, texture.border, root->physDeviceProps.limits.maxSamplerAnisotropy), nullptr, *pVkDynLoader));
+		resourceBindings.emplace_back(
+			vk::DescriptorSetLayoutBinding()
+				.setBinding(static_cast<uint32_t>(texture.id))
+				.setDescriptorCount(1)
+				.setDescriptorType(vk::DescriptorType::eCombinedImageSampler)
+				.setPImmutableSamplers(&samplers.back())
+				.setStageFlags(vk::ShaderStageFlagBits::eCompute)
+		);
+	}
+	for (const auto& image : storage_images)
+	{
+		if (!claimBinding(static_cast<uint32_t>(image.binding)))
+		{
+			broken = true;
+			return;
+		}
+		resourceBindings.emplace_back(
+			vk::DescriptorSetLayoutBinding()
+				.setBinding(static_cast<uint32_t>(image.binding))
+				.setDescriptorCount(1)
+				.setDescriptorType(vk::DescriptorType::eStorageImage)
+				.setStageFlags(vk::ShaderStageFlagBits::eCompute)
+		);
+	}
+	for (const auto& buffer : storage_buffers)
+	{
+		if (!claimBinding(static_cast<uint32_t>(buffer.binding)))
+		{
+			broken = true;
+			return;
+		}
+		resourceBindings.emplace_back(
+			vk::DescriptorSetLayoutBinding()
+				.setBinding(static_cast<uint32_t>(buffer.binding))
+				.setDescriptorCount(1)
+				.setDescriptorType(vk::DescriptorType::eStorageBuffer)
+				.setStageFlags(vk::ShaderStageFlagBits::eCompute)
+		);
+	}
+
+	resource_set_layout = dev.createDescriptorSetLayout(
+		vk::DescriptorSetLayoutCreateInfo()
+			.setBindingCount(static_cast<uint32_t>(resourceBindings.size()))
+			.setPBindings(resourceBindings.empty() ? nullptr : resourceBindings.data()),
+		nullptr, *pVkDynLoader);
+	textures_first_set = static_cast<uint32_t>(setLayouts.size());
+	setLayouts.push_back(resource_set_layout);
+	if (setLayouts.size() > limits.maxBoundDescriptorSets)
+	{
+		broken = true;
+		debug(LOG_ERROR, "Compute pipeline \"%s\" uses %zu descriptor sets; device allows %" PRIu32,
+			shaderInfo.friendly_name, setLayouts.size(), limits.maxBoundDescriptorSets);
+		return;
+	}
+	layout = dev.createPipelineLayout(
+		vk::PipelineLayoutCreateInfo()
+			.setSetLayoutCount(static_cast<uint32_t>(setLayouts.size()))
+			.setPSetLayouts(setLayouts.data()),
+		nullptr, *pVkDynLoader);
+
+	const std::string compSpv = vk_stage_path(shaderInfo, gfx_api::shader_stage_kind::compute);
+	const auto code = VkPSO::readShaderBuf(compSpv);
+	if (code.empty())
+	{
+		broken = true;
+		debug(LOG_ERROR, "Failed to read compute shader %s", compSpv.c_str());
+		return;
+	}
+	shaderModule = dev.createShaderModule(
+		vk::ShaderModuleCreateInfo().setCodeSize(code.size() * sizeof(uint32_t)).setPCode(code.data()),
+		nullptr, *pVkDynLoader);
+
+	std::vector<char> specializationData;
+	std::vector<vk::SpecializationMapEntry> specializationEntries;
+	auto appendUint32 = [&](uint32_t constantID, uint32_t value) {
+		const size_t copyIdx = specializationData.size();
+		specializationData.resize(copyIdx + sizeof(uint32_t));
+		memcpy(&specializationData[copyIdx], &value, sizeof(uint32_t));
+		specializationEntries.emplace_back(constantID, static_cast<uint32_t>(copyIdx), sizeof(uint32_t));
+	};
+	if (shaderInfo.spec_constants & gfx_api::spec_shadow_mode)
+	{
+		appendUint32(1, root->shadowConstants.shadowMode);
+	}
+	if (shaderInfo.spec_constants & gfx_api::spec_shadow_filter_size)
+	{
+		appendUint32(2, root->shadowConstants.shadowFilterSize);
+	}
+	if (shaderInfo.spec_constants & gfx_api::spec_shadow_cascades)
+	{
+		appendUint32(3, root->shadowConstants.shadowCascadesCount);
+	}
+	if (shaderInfo.spec_constants & gfx_api::spec_point_light_enabled)
+	{
+		appendUint32(4, static_cast<uint32_t>(root->shadowConstants.isPointLightPerPixelEnabled));
+	}
+	vk::SpecializationInfo specInfo;
+	vk::PipelineShaderStageCreateInfo stage = vk::PipelineShaderStageCreateInfo()
+		.setStage(vk::ShaderStageFlagBits::eCompute)
+		.setModule(shaderModule)
+		.setPName("main");
+	if (!specializationEntries.empty())
+	{
+		specInfo
+			.setMapEntryCount(static_cast<uint32_t>(specializationEntries.size()))
+			.setPMapEntries(specializationEntries.data())
+			.setDataSize(specializationData.size())
+			.setPData(specializationData.data());
+		stage.setPSpecializationInfo(&specInfo);
+	}
+
+	const auto pipelineInfo = vk::ComputePipelineCreateInfo()
+		.setStage(stage)
+		.setLayout(layout);
+	try
+	{
+		const auto result = dev.createComputePipelines(vk::PipelineCache(), { pipelineInfo }, nullptr, *pVkDynLoader);
+		if (result.result != vk::Result::eSuccess || result.value.empty() || !result.value[0])
+		{
+			broken = true;
+			debug(LOG_ERROR, "createComputePipelines failed for \"%s\": %s", shaderInfo.friendly_name, vk::to_string(result.result).c_str());
+			return;
+		}
+		object = result.value[0];
+	}
+	catch (const vk::SystemError& e)
+	{
+		broken = true;
+		debug(LOG_ERROR, "createComputePipelines failed for \"%s\": %s", shaderInfo.friendly_name, e.what());
+	}
+}
+
+VkComputePSO::~VkComputePSO()
+{
+	if (object)
+	{
+		dev.destroyPipeline(object, nullptr, *pVkDynLoader);
+	}
+	if (shaderModule)
+	{
+		dev.destroyShaderModule(shaderModule, nullptr, *pVkDynLoader);
+	}
+	if (layout)
+	{
+		dev.destroyPipelineLayout(layout, nullptr, *pVkDynLoader);
+	}
+	if (resource_set_layout)
+	{
+		dev.destroyDescriptorSetLayout(resource_set_layout, nullptr, *pVkDynLoader);
+	}
+	for (auto sampler : samplers)
+	{
+		dev.destroySampler(sampler, nullptr, *pVkDynLoader);
+	}
+	for (auto setLayout : cbuffer_set_layout)
+	{
+		dev.destroyDescriptorSetLayout(setLayout, nullptr, *pVkDynLoader);
+	}
+}
+
+void VkComputePSO::bind_sampled_textures(const std::vector<gfx_api::texture_input>& descs, const std::vector<gfx_api::abstract_texture*>& textures)
+{
+	ASSERT_OR_RETURN(, !broken && object, "compute pipeline is broken");
+	ASSERT(textures.size() == descs.size(), "Sampled texture count mismatch");
+	boundSampled = textures;
+	resourcesDirty = true;
+}
+
+void VkComputePSO::bind_storage_images(const std::vector<gfx_api::storage_image_input>& descs, const std::vector<gfx_api::abstract_texture*>& textures)
+{
+	ASSERT_OR_RETURN(, !broken && object, "compute pipeline is broken");
+	ASSERT(textures.size() == descs.size(), "Storage image count mismatch");
+	boundStorageImages = textures;
+	resourcesDirty = true;
+}
+
+void VkComputePSO::bind_storage_buffers(const std::vector<gfx_api::storage_buffer_input>& descs, const std::vector<gfx_api::buffer*>& buffers)
+{
+	ASSERT_OR_RETURN(, !broken && object, "compute pipeline is broken");
+	ASSERT(buffers.size() == descs.size(), "Storage buffer count mismatch");
+	boundStorageBuffers = buffers;
+	resourcesDirty = true;
+}
+
+void VkComputePSO::resetBindings()
+{
+	boundSampled.clear();
+	boundStorageImages.clear();
+	boundStorageBuffers.clear();
+	resourcesDirty = true;
+}
+
+bool VkComputePSO::flushResourceSet()
+{
+	if (!resourcesDirty)
+	{
+		return true;
+	}
+	// Each declared resource must be bound again after every pipeline bind.
+	ASSERT_OR_RETURN(false, boundSampled.size() == sampled.size(), "Compute dispatch with %zu of %zu sampled textures bound", boundSampled.size(), sampled.size());
+	ASSERT_OR_RETURN(false, boundStorageImages.size() == storage_images.size(), "Compute dispatch with %zu of %zu storage images bound", boundStorageImages.size(), storage_images.size());
+	ASSERT_OR_RETURN(false, boundStorageBuffers.size() == storage_buffers.size(), "Compute dispatch with %zu of %zu storage buffers bound", boundStorageBuffers.size(), storage_buffers.size());
+	// The pool allocates every descriptor in the layout, bound or not.
+	const size_t descriptorTotal = sampled.size() + storage_images.size() + storage_buffers.size();
+	const uint32_t descriptorCount = static_cast<uint32_t>(std::max<size_t>(descriptorTotal, 1));
+	const auto sets = const_cast<VkRoot*>(root)->allocateDescriptorSet(resource_set_layout, vk::DescriptorType::eStorageImage, descriptorCount);
+
+	std::vector<vk::DescriptorImageInfo> sampledInfos;
+	std::vector<vk::DescriptorImageInfo> storageImageInfos;
+	std::vector<vk::DescriptorBufferInfo> storageBufferInfos;
+	sampledInfos.reserve(boundSampled.size());
+	storageImageInfos.reserve(boundStorageImages.size());
+	storageBufferInfos.reserve(boundStorageBuffers.size());
+
+	for (auto* texture : boundSampled)
+	{
+		vk::ImageLayout imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+		const vk::ImageView view = computeResourceImageView(texture, false, imageLayout);
+		sampledInfos.emplace_back(vk::DescriptorImageInfo().setImageView(view).setImageLayout(imageLayout));
+	}
+	for (auto* texture : boundStorageImages)
+	{
+		vk::ImageLayout imageLayout = vk::ImageLayout::eGeneral;
+		const vk::ImageView view = computeResourceImageView(texture, true, imageLayout);
+		storageImageInfos.emplace_back(vk::DescriptorImageInfo().setImageView(view).setImageLayout(vk::ImageLayout::eGeneral));
+	}
+	for (auto* buffer : boundStorageBuffers)
+	{
+		ASSERT(buffer != nullptr, "compute storage buffer is null");
+		auto* vkBuffer = static_cast<VkBuf*>(buffer);
+		storageBufferInfos.emplace_back(vk::DescriptorBufferInfo(vkBuffer->object, 0, VK_WHOLE_SIZE));
+	}
+
+	std::vector<vk::WriteDescriptorSet> writes;
+	writes.reserve(descriptorTotal);
+	for (size_t i = 0; i < sampledInfos.size(); ++i)
+	{
+		writes.emplace_back(vk::WriteDescriptorSet()
+			.setDstSet(sets[0])
+			.setDstBinding(static_cast<uint32_t>(sampled[i].id))
+			.setDescriptorCount(1)
+			.setDescriptorType(vk::DescriptorType::eCombinedImageSampler)
+			.setPImageInfo(&sampledInfos[i]));
+	}
+	for (size_t i = 0; i < storageImageInfos.size(); ++i)
+	{
+		writes.emplace_back(vk::WriteDescriptorSet()
+			.setDstSet(sets[0])
+			.setDstBinding(static_cast<uint32_t>(storage_images[i].binding))
+			.setDescriptorCount(1)
+			.setDescriptorType(vk::DescriptorType::eStorageImage)
+			.setPImageInfo(&storageImageInfos[i]));
+	}
+	for (size_t i = 0; i < storageBufferInfos.size(); ++i)
+	{
+		writes.emplace_back(vk::WriteDescriptorSet()
+			.setDstSet(sets[0])
+			.setDstBinding(static_cast<uint32_t>(storage_buffers[i].binding))
+			.setDescriptorCount(1)
+			.setDescriptorType(vk::DescriptorType::eStorageBuffer)
+			.setPBufferInfo(&storageBufferInfos[i]));
+	}
+	if (!writes.empty())
+	{
+		dev.updateDescriptorSets(writes, nullptr, *pVkDynLoader);
+	}
+	buffering_mechanism::get_current_resources().currentDrawCmdBuffer()->bindDescriptorSets(
+		vk::PipelineBindPoint::eCompute, layout, textures_first_set, sets[0], {}, *pVkDynLoader);
+	resourcesDirty = false;
+	return true;
+}
+
+VkComputePSOId::VkComputePSOId(VkRoot& root, size_t psoID, bool isBroken)
+	: root(&root)
+	, psoID(psoID)
+{
+	broken = isBroken;
+}
+
+VkComputePSOId::~VkComputePSOId()
+{
+}
+
+VkComputePSO* VkComputePSOId::current() const
+{
+	if (root == nullptr || psoID >= root->createdComputePipelines.size())
+	{
+		return nullptr;
+	}
+	return root->createdComputePipelines[psoID].pso;
+}
+
+void VkComputePSOId::bind_sampled_textures(const std::vector<gfx_api::texture_input>& descs, const std::vector<gfx_api::abstract_texture*>& textures)
+{
+	if (VkComputePSO* pso = current())
+	{
+		pso->bind_sampled_textures(descs, textures);
+	}
+}
+
+void VkComputePSOId::bind_storage_images(const std::vector<gfx_api::storage_image_input>& descs, const std::vector<gfx_api::abstract_texture*>& textures)
+{
+	if (VkComputePSO* pso = current())
+	{
+		pso->bind_storage_images(descs, textures);
+	}
+}
+
+void VkComputePSOId::bind_storage_buffers(const std::vector<gfx_api::storage_buffer_input>& descs, const std::vector<gfx_api::buffer*>& buffers)
+{
+	if (VkComputePSO* pso = current())
+	{
+		pso->bind_storage_buffers(descs, buffers);
+	}
+}
+
+gfx_api::pipeline_state_object* VkRoot::build_compute_pipeline(gfx_api::pipeline_state_object* existing, const gfx_api::compute_pipeline_create_info& info)
+{
+	VkComputePSO* created = nullptr;
+	try
+	{
+		created = new VkComputePSO(dev, physDeviceProps.limits, info, vkDynLoader, *this);
+	}
+	catch (const vk::SystemError& e)
+	{
+		debug(LOG_ERROR, "Failed to build compute pipeline: %s", e.what());
+		created = nullptr;
+	}
+
+	const bool isBroken = created == nullptr || created->broken || !created->object;
+	auto createInfo = std::make_shared<gfx_api::compute_pipeline_create_info>(info);
+
+	if (existing == nullptr)
+	{
+		createdComputePipelines.push_back(ComputePipelineRegistry{ createInfo, created });
+		return new VkComputePSOId(*this, createdComputePipelines.size() - 1, isBroken);
+	}
+
+	auto* previous = dynamic_cast<VkComputePSOId*>(existing);
+	ASSERT_OR_RETURN(nullptr, previous != nullptr && previous->root == this, "existing compute pipeline is not a VkComputePSOId");
+	ASSERT_OR_RETURN(nullptr, previous->psoID < createdComputePipelines.size(), "compute pipeline index is out of range");
+
+	auto& entry = createdComputePipelines[previous->psoID];
+	const bool entryWorks = entry.pso != nullptr && !entry.pso->broken && entry.pso->object;
+	if (isBroken && entryWorks)
+	{
+		// Every id for this entry would resolve to the failed pipeline, so keep the working one and return a
+		// broken object that names no entry. (`created` was never recorded, so it can be deleted now.)
+		delete created;
+		auto* failed = new gfx_api::compute_pipeline_state_object();
+		failed->broken = true;
+		return failed;
+	}
+	if (entry.pso != nullptr)
+	{
+		retireComputePSO(entry.pso);
+	}
+	entry.createInfo = std::move(createInfo);
+	entry.pso = created;
+	return new VkComputePSOId(*this, previous->psoID, isBroken);
+}
+
+void VkRoot::bind_compute_pipeline(gfx_api::pipeline_state_object* pso)
+{
+	ASSERT(isComputePassActive(), "bind_compute_pipeline outside a compute pass");
+	// Cleared first, so a failed bind can't leave the previous pipeline to be dispatched.
+	currentComputePSO = nullptr;
+	auto* id = dynamic_cast<VkComputePSOId*>(pso);
+	ASSERT_OR_RETURN(, id != nullptr, "compute pipeline is not ready");
+	auto* compute = id->current();
+	ASSERT_OR_RETURN(, compute != nullptr && !compute->broken && compute->object, "compute pipeline is not ready");
+	// Resources bound to an earlier use of this pipeline may have been destroyed since.
+	compute->resetBindings();
+	currentComputePSO = compute;
+	buffering_mechanism::get_current_resources().ensureDrawCmdBufferBegun();
+	frameHasDrawCommands = true;
+	buffering_mechanism::get_current_resources().currentDrawCmdBuffer()->bindPipeline(vk::PipelineBindPoint::eCompute, compute->object, vkDynLoader);
+}
+
+void VkRoot::retireComputePSO(VkComputePSO* pso)
+{
+	if (pso == nullptr)
+	{
+		return;
+	}
+	if (pso == currentComputePSO)
+	{
+		currentComputePSO = nullptr;
+	}
+	buffering_mechanism::get_current_resources().compute_pso_to_delete.emplace_back(pso);
+}
+
+void VkRoot::dispatch_compute(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ)
+{
+	ASSERT(isComputePassActive(), "dispatch_compute outside a compute pass");
+	ASSERT_OR_RETURN(, currentComputePSO != nullptr, "currentComputePSO == NULL");
+	const auto& limits = physDeviceProps.limits;
+	ASSERT(groupsX >= 1 && groupsX <= limits.maxComputeWorkGroupCount[0], "groupsX %u is outside the device limit", groupsX);
+	ASSERT(groupsY >= 1 && groupsY <= limits.maxComputeWorkGroupCount[1], "groupsY %u is outside the device limit", groupsY);
+	ASSERT(groupsZ >= 1 && groupsZ <= limits.maxComputeWorkGroupCount[2], "groupsZ %u is outside the device limit", groupsZ);
+	buffering_mechanism::get_current_resources().ensureDrawCmdBufferBegun();
+	if (!currentComputePSO->flushResourceSet())
+	{
+		return;
+	}
+	frameHasDrawCommands = true;
+	buffering_mechanism::get_current_resources().currentDrawCmdBuffer()->dispatch(groupsX, groupsY, groupsZ, vkDynLoader);
+}
+
+gfx_api::texture* VkRoot::create_storage_texture(size_t width, size_t height, gfx_api::pixel_format format, const std::string& debugName)
+{
+	if (width == 0 || height == 0)
+	{
+		return nullptr;
+	}
+	if (!textureFormatIsSupported(gfx_api::pixel_format_target::texture_2d, format, gfx_api::pixel_format_usage::storage_image))
+	{
+		debug(LOG_ERROR, "Format is not supported as a storage image: %s", debugName.c_str());
+		return nullptr;
+	}
+	return new VkRenderedImage(*this, width, height, gfx_api::pixelFormatToVkFormat(format), debugName,
+		vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage);
 }
 
 void VkRoot::rebuildPipelinesIfNecessary()
@@ -3381,6 +4034,14 @@ bool VkRoot::PipelineSurfaceAllocator::create(gfx_api::PipelineSurfaceId id, con
 			{
 				auto* rendered = new VkRenderedImage(root, createSpec.width, createSpec.height, vkFormat,
 					pipelineSurfaceDebugName(id));
+				gpu.texture.reset(rendered);
+				break;
+			}
+			case gfx_api::SurfaceStorageKind::StorageColor2D:
+			{
+				auto* rendered = new VkRenderedImage(root, createSpec.width, createSpec.height, vkFormat,
+					pipelineSurfaceDebugName(id),
+					vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage);
 				gpu.texture.reset(rendered);
 				break;
 			}
@@ -3914,7 +4575,7 @@ int rateDeviceSuitability(const vk::PhysicalDevice &device, const vk::SurfaceKHR
 	QueueFamilyIndices indices = findQueueFamilies(device, surface, vkDynLoader);
 	if (!indices.isComplete())
 	{
-		debug(LOG_3D, "Excluding deviceID [%" PRIu32 "] (%s) because: Unable to find graphics + present queue families", deviceProperties.deviceID, deviceProperties.deviceName.data());
+		debug(LOG_3D, "Excluding deviceID [%" PRIu32 "] (%s) because: Unable to find a queue family with eGraphics and eCompute, plus a present queue", deviceProperties.deviceID, deviceProperties.deviceName.data());
 		return 0;
 	}
 	if (indices.graphicsFamily.value() == indices.presentFamily.value())
@@ -4038,6 +4699,7 @@ void VkRoot::shutdown()
 	resetAllPipelineSurfaceSlots();
 
 	destroyGpuTimingQueryPool();
+	destroyGpuPassTimingQueryPool();
 	destroyPerfQueryPool();
 
 	if (dev)
@@ -4053,6 +4715,12 @@ void VkRoot::shutdown()
 			}
 		}
 		createdPipelines.clear();
+		currentComputePSO = nullptr;
+		for (auto& entry : createdComputePipelines)
+		{
+			delete entry.pso;
+		}
+		createdComputePipelines.clear();
 
 		// ShadowMap was reset above; swapchain/scene surfaces were reset in destroySwapchain.
 		// destroy default depth map texture
@@ -4155,7 +4823,18 @@ void VkRoot::finalizeActiveRecording()
 
 	auto& frameResources = buffering_mechanism::get_current_resources();
 
-	if (hasActivePass)
+	if (hasActivePass && isComputePassActive())
+	{
+		if (frameResources.drawCmdBufferBegun)
+		{
+			perfSamplePassEnd(frameResources.drawCmdBuffer());
+			frameResources.endDrawCmdDebugLabel(perFrameResources_t::DebugLabelKind::Pass);
+		}
+		setComputePassActive(false);
+		_activePassDesc = nullptr;
+		currentComputePSO = nullptr;
+	}
+	else if (hasActivePass)
 	{
 		if (frameResources.drawCmdBufferBegun)
 		{
@@ -4704,6 +5383,15 @@ void VkRoot::createSwapchain(bool allowHandleSurfaceLost)
 		createSwapchainInfo.setPQueueFamilyIndices(queueFamilyIndicesU32);
 	}
 
+#if WZ_VK_PRESENT_TIMING_EXT
+	vk::SwapchainCreateFlagsKHR presentTimingFlags;
+	const bool usePresentTimingEXT = hasPresentTimingEXT && queryPresentTimingSurfaceSupport(presentTimingFlags);
+	if (usePresentTimingEXT)
+	{
+		createSwapchainInfo.setFlags(createSwapchainInfo.flags | presentTimingFlags);
+	}
+#endif
+
 	try {
 		swapchain = dev.createSwapchainKHR(createSwapchainInfo, nullptr, vkDynLoader);
 		refreshDurationSwapchain = vk::SwapchainKHR(); // re-query for the new swapchain (handles can be reused)
@@ -4720,6 +5408,18 @@ void VkRoot::createSwapchain(bool allowHandleSurfaceLost)
 	{
 		dev.destroySwapchainKHR(createSwapchainInfo.oldSwapchain, nullptr, vkDynLoader);
 	}
+
+	presentTimingMode = hasDisplayTiming ? PresentTimingMode::DisplayTimingGOOGLE : PresentTimingMode::None;
+#if WZ_VK_PRESENT_TIMING_EXT
+	presentTimingOutstanding = 0;
+	presentTimingResults.clear();
+	refreshDurationCounter = UINT64_MAX;
+	if (usePresentTimingEXT)
+	{
+		setupPresentTimingSwapchain();
+	}
+#endif
+	logPresentTimingMode();
 
 	// createSwapchainImageViews
 	swapchainImages = dev.getSwapchainImagesKHR(swapchain, vkDynLoader);
@@ -5252,10 +5952,8 @@ gfx_api::pixel_format_usage::flags VkRoot::getPixelFormatUsageSupport(gfx_api::p
 	}
 
 	// [storage_image support]
-	//	- Following feature bits are required:
-	//		- VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT (of course)
-	//		- TODO: Will we need to check any other bits for WZ's use-cases?
-	if (checkFormatSupport(physicalDevice, vulkan_format, vk::ImageTiling::eLinear /* ? */, vk::FormatFeatureFlagBits::eStorageImage, vkDynLoader))
+	// Storage images are created optimal-tiled (VkRenderedImage / create_storage_texture).
+	if (checkFormatSupport(physicalDevice, vulkan_format, vk::ImageTiling::eOptimal, vk::FormatFeatureFlagBits::eStorageImage, vkDynLoader))
 	{
 		retVal |= gfx_api::pixel_format_usage::storage_image;
 	}
@@ -5295,6 +5993,7 @@ bool VkRoot::initPixelFormatsSupport()
 	PIXEL_FORMAT_SUPPORT_SET(gfx_api::pixel_format::FORMAT_R16_UNORM)
 	PIXEL_FORMAT_SUPPORT_SET(gfx_api::pixel_format::FORMAT_RG16_UNORM)
 	PIXEL_FORMAT_SUPPORT_SET(gfx_api::pixel_format::FORMAT_RGBA8_SRGB_PACK8)
+	PIXEL_FORMAT_SUPPORT_SET(gfx_api::pixel_format::FORMAT_R16G16B16A16_SFLOAT)
 
 	// RGB8 is optional
 	PIXEL_FORMAT_SUPPORT_SET(gfx_api::pixel_format::FORMAT_RGB8_UNORM_PACK8)
@@ -5361,7 +6060,8 @@ bool VkRoot::getQueueFamiliesInfo()
 	ASSERT(surface, "Surface is null");
 
 	queueFamilyIndices = findQueueFamilies(physicalDevice, surface, vkDynLoader);
-	ASSERT_OR_RETURN(false, queueFamilyIndices.isComplete(), "Did not receive complete indices from findQueueFamilies");
+	ASSERT_OR_RETURN(false, queueFamilyIndices.isComplete(), "Did not receive complete indices from findQueueFamilies (need eGraphics|eCompute and a present queue)");
+	graphicsQueueSupportsCompute = true;
 
 	// check for optional features of queue family
 	const auto queuesFamilies = physicalDevice.getQueueFamilyProperties(vkDynLoader);
@@ -5390,9 +6090,58 @@ bool VkRoot::createLogicalDevice()
 	enabledDeviceExtensions = deviceExtensions;
 	auto supportedOptionalExtensions = findSupportedDeviceExtensions(physicalDevice, optionalDeviceExtensions, vkDynLoader);
 	enabledDeviceExtensions.insert(std::end(enabledDeviceExtensions), supportedOptionalExtensions.begin(), supportedOptionalExtensions.end());
-	hasDisplayTiming = std::any_of(enabledDeviceExtensions.begin(), enabledDeviceExtensions.end(), [](const char *extension) {
-		return strcmp(extension, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) == 0;
+	auto deviceExtensionEnabled = [this](const char *name) {
+		return std::any_of(enabledDeviceExtensions.begin(), enabledDeviceExtensions.end(), [name](const char *extension) {
+			return strcmp(extension, name) == 0;
+		});
+	};
+	hasDisplayTiming = deviceExtensionEnabled(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+
+#if WZ_VK_PRESENT_TIMING_EXT
+	// VK_EXT_present_timing needs VK_KHR_present_id2, VK_KHR_calibrated_timestamps and (on the instance)
+	// VK_KHR_get_surface_capabilities2, and the presentTiming and presentId2 features
+	hasSurfaceCapabilities2 = std::any_of(instanceExtensions.begin(), instanceExtensions.end(), [](const char *extension) {
+		return strcmp(extension, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0;
 	});
+	hasPresentTimingEXT = hasSurfaceCapabilities2
+		&& deviceExtensionEnabled(VK_EXT_PRESENT_TIMING_EXTENSION_NAME)
+		&& deviceExtensionEnabled(VK_KHR_PRESENT_ID_2_EXTENSION_NAME)
+		&& deviceExtensionEnabled(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)
+		&& canUseVulkanDeviceAPI((uint32_t)VK_MAKE_VERSION(1, 1, 0)) // for vkGetPhysicalDeviceFeatures2
+		&& vkDynLoader.vkGetPhysicalDeviceFeatures2 != nullptr;
+	if (hasPresentTimingEXT)
+	{
+		VkPhysicalDevicePresentId2FeaturesKHR presentId2Features = {};
+		presentId2Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+		VkPhysicalDevicePresentTimingFeaturesEXT presentTimingFeatures = {};
+		presentTimingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT;
+		presentTimingFeatures.pNext = &presentId2Features;
+		VkPhysicalDeviceFeatures2 features2 = {};
+		features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		features2.pNext = &presentTimingFeatures;
+		vkDynLoader.vkGetPhysicalDeviceFeatures2(static_cast<VkPhysicalDevice>(physicalDevice), &features2);
+		hasPresentTimingEXT = presentTimingFeatures.presentTiming && presentId2Features.presentId2;
+	}
+	if (!hasPresentTimingEXT)
+	{
+		for (const char *unused : {VK_EXT_PRESENT_TIMING_EXTENSION_NAME, VK_KHR_PRESENT_ID_2_EXTENSION_NAME, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})
+		{
+			enabledDeviceExtensions.erase(std::remove_if(enabledDeviceExtensions.begin(), enabledDeviceExtensions.end(), [unused](const char *extension) {
+				return strcmp(extension, unused) == 0;
+			}), enabledDeviceExtensions.end());
+		}
+	}
+	VkPhysicalDevicePresentId2FeaturesKHR enablePresentId2 = {};
+	enablePresentId2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+	enablePresentId2.presentId2 = VK_TRUE;
+	VkPhysicalDevicePresentTimingFeaturesEXT enablePresentTiming = {};
+	enablePresentTiming.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT;
+	enablePresentTiming.pNext = &enablePresentId2;
+	enablePresentTiming.presentTiming = VK_TRUE;
+	const void *deviceCreatePNext = hasPresentTimingEXT ? &enablePresentTiming : nullptr;
+#else
+	const void *deviceCreatePNext = nullptr;
+#endif
 
 	// create logical device
 	std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
@@ -5429,6 +6178,7 @@ bool VkRoot::createLogicalDevice()
 	debug(LOG_3D, "Using device extensions: %s", deviceExtensionsAsString.c_str());
 
 	const auto deviceCreateInfo = vk::DeviceCreateInfo()
+		.setPNext(deviceCreatePNext)
 		.setEnabledExtensionCount(static_cast<uint32_t>(enabledDeviceExtensions.size()))
 		.setPpEnabledExtensionNames(enabledDeviceExtensions.data())
 		.setPEnabledFeatures(&enabledFeatures)
@@ -5572,6 +6322,7 @@ void VkRoot::getQueues()
 
 void VkRoot::draw(const std::size_t& offset, const std::size_t& count, const gfx_api::primitive_type&)
 {
+	ASSERT(!isComputePassActive(), "draw during a compute pass");
 	ASSERT_OR_RETURN(, renderGraphExecuting() && hasActivePass,
 		"draw() called outside render graph record callback");
 
@@ -5582,6 +6333,7 @@ void VkRoot::draw(const std::size_t& offset, const std::size_t& count, const gfx
 
 void VkRoot::draw_instanced(const std::size_t& offset, const std::size_t &count, const gfx_api::primitive_type &primitive, std::size_t instance_count)
 {
+	ASSERT(!isComputePassActive(), "draw_instanced during a compute pass");
 	ASSERT(offset <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()), "offset (%zu) exceeds uint32_t max", offset);
 	ASSERT(count <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()), "count (%zu) exceeds uint32_t max", count);
 	buffering_mechanism::get_current_resources().currentDrawCmdBuffer()->draw(static_cast<uint32_t>(count), static_cast<uint32_t>(instance_count), static_cast<uint32_t>(offset), 0, vkDynLoader);
@@ -5589,6 +6341,7 @@ void VkRoot::draw_instanced(const std::size_t& offset, const std::size_t &count,
 
 void VkRoot::draw_elements(const std::size_t& offset, const std::size_t& count, const gfx_api::primitive_type&, const gfx_api::index_type&)
 {
+	ASSERT(!isComputePassActive(), "draw_elements during a compute pass");
 	ASSERT_OR_RETURN(, renderGraphExecuting() && hasActivePass,
 		"draw_elements() called outside render graph record callback");
 	ASSERT_OR_RETURN(, currentPSO != nullptr, "currentPSO == NULL");
@@ -5599,6 +6352,7 @@ void VkRoot::draw_elements(const std::size_t& offset, const std::size_t& count, 
 
 void VkRoot::draw_elements_instanced(const std::size_t& offset, const std::size_t &count, const gfx_api::primitive_type &primitive, const gfx_api::index_type& index, std::size_t instance_count)
 {
+	ASSERT(!isComputePassActive(), "draw_elements_instanced during a compute pass");
 	ASSERT_OR_RETURN(, currentPSO != nullptr, "currentPSO == NULL");
 	ASSERT(offset <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()), "offset (%zu) exceeds uint32_t max", offset);
 	ASSERT(count <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()), "count (%zu) exceeds uint32_t max", count);
@@ -5883,8 +6637,11 @@ bool VkRoot::supportsTessellationShaders() const
 
 vk::PipelineStageFlags VkRoot::textureSamplingStages() const
 {
-	// Must match the stages VkPSO makes texture bindings visible to
-	vk::PipelineStageFlags stages = vk::PipelineStageFlagBits::eFragmentShader;
+	// Fragment and compute both sample VkTexture / VkTextureArray.
+	// Tessellation evaluation does too, when the device feature is enabled
+	// (that stage is invalid in a barrier otherwise).
+	vk::PipelineStageFlags stages = vk::PipelineStageFlagBits::eFragmentShader
+		| vk::PipelineStageFlagBits::eComputeShader;
 	if (supportsTessellationShaders())
 	{
 		// (only valid in a barrier with the tessellationShader feature enabled)
@@ -6117,6 +6874,29 @@ void VkRoot::set_constants(const void* buffer, const std::size_t& size)
 
 void VkRoot::set_uniforms_set(const size_t& uniform_set, const void* buffer, size_t size)
 {
+	if (isComputePassActive())
+	{
+		ASSERT_OR_RETURN(, currentComputePSO != nullptr, "currentComputePSO == NULL");
+		ASSERT(size <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()), "size (%zu) exceeds uint32_t max", size);
+		const auto stagingMemory = buffering_mechanism::get_current_resources().uniformBufferAllocator.alloc(static_cast<uint32_t>(size), physDeviceProps.limits.minUniformBufferOffsetAlignment);
+		void* mapped = buffering_mechanism::get_current_resources().uniformBufferAllocator.mapMemory(stagingMemory);
+		memcpy(reinterpret_cast<uint8_t*>(mapped), buffer, size);
+		const auto bufferInfo = vk::DescriptorBufferInfo(stagingMemory.buffer, 0, size);
+		auto sets = allocateDescriptorSet(currentComputePSO->cbuffer_set_layout[uniform_set], vk::DescriptorType::eUniformBufferDynamic, 1);
+		const auto descriptorWrite = std::array<vk::WriteDescriptorSet, 1>{
+			vk::WriteDescriptorSet()
+				.setDescriptorCount(1)
+				.setDescriptorType(vk::DescriptorType::eUniformBufferDynamic)
+				.setDstBinding(0)
+				.setPBufferInfo(&bufferInfo)
+				.setDstSet(sets[0])
+		};
+		dev.updateDescriptorSets(descriptorWrite, nullptr, vkDynLoader);
+		const auto dynamicOffsets = std::array<uint32_t, 1>{ stagingMemory.offset };
+		buffering_mechanism::get_current_resources().currentDrawCmdBuffer()->bindDescriptorSets(
+			vk::PipelineBindPoint::eCompute, currentComputePSO->layout, static_cast<uint32_t>(uniform_set), sets[0], dynamicOffsets, vkDynLoader);
+		return;
+	}
 	ASSERT_OR_RETURN(, currentPSO != nullptr, "currentPSO == NULL");
 	ASSERT(size <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()), "size (%zu) exceeds uint32_t max", size);
 	const auto stagingMemory = buffering_mechanism::get_current_resources().uniformBufferAllocator.alloc(static_cast<uint32_t>(size), physDeviceProps.limits.minUniformBufferOffsetAlignment);
@@ -6208,6 +6988,32 @@ gfx_api::frame_uniform_allocation VkRoot::upload_frame_uniform_raw(const void* d
 
 void VkRoot::set_frame_uniform_at(size_t slot, const gfx_api::frame_uniform_allocation& allocation, std::type_index type)
 {
+	if (isComputePassActive())
+	{
+		ASSERT_OR_RETURN(, currentComputePSO != nullptr, "currentComputePSO == NULL");
+		ASSERT_OR_RETURN(, slot < currentComputePSO->cbuffer_set_layout.size(), "Uniform set %zu is out of range", slot);
+		if (allocation.generation == 0 || !allocation.valid() || allocation.generation != frameUniformGeneration()
+			|| allocation.handle == 0 || allocation.handle > frameUniforms.size())
+		{
+			return;
+		}
+		const auto& uploaded = frameUniforms[static_cast<size_t>(allocation.handle) - 1];
+		const auto bufferInfo = vk::DescriptorBufferInfo(uploaded.buffer, 0, uploaded.size);
+		auto sets = allocateDescriptorSet(currentComputePSO->cbuffer_set_layout[slot], vk::DescriptorType::eUniformBufferDynamic, 1);
+		const auto descriptorWrite = std::array<vk::WriteDescriptorSet, 1>{
+			vk::WriteDescriptorSet()
+				.setDescriptorCount(1)
+				.setDescriptorType(vk::DescriptorType::eUniformBufferDynamic)
+				.setDstBinding(0)
+				.setPBufferInfo(&bufferInfo)
+				.setDstSet(sets[0])
+		};
+		dev.updateDescriptorSets(descriptorWrite, nullptr, vkDynLoader);
+		const auto dynamicOffsets = std::array<uint32_t, 1>{ uploaded.offset };
+		buffering_mechanism::get_current_resources().currentDrawCmdBuffer()->bindDescriptorSets(
+			vk::PipelineBindPoint::eCompute, currentComputePSO->layout, static_cast<uint32_t>(slot), sets[0], dynamicOffsets, vkDynLoader);
+		return;
+	}
 	ASSERT_OR_RETURN(, currentPSO != nullptr, "currentPSO == NULL");
 	ASSERT_OR_RETURN(, slot < currentPSO->cbuffer_set_layout.size(), "Uniform set %zu is out of range (have %zu)", slot, currentPSO->cbuffer_set_layout.size());
 	ASSERT(slot >= currentPSO->uniformBlockTypes.size() || currentPSO->uniformBlockTypes[slot] == type,
@@ -6237,6 +7043,20 @@ void VkRoot::set_frame_uniform_at(size_t slot, const gfx_api::frame_uniform_allo
 
 void VkRoot::set_uniforms(const size_t& first, const std::vector<std::tuple<const void*, size_t>>& uniform_blocks)
 {
+	if (isComputePassActive())
+	{
+		ASSERT_OR_RETURN(, currentComputePSO != nullptr, "currentComputePSO == NULL");
+		for (size_t i = 0, e = uniform_blocks.size(); i < e && (first + i) < currentComputePSO->cbuffer_set_layout.size(); ++i)
+		{
+			auto* buffer = std::get<0>(uniform_blocks[i]);
+			if (buffer == nullptr)
+			{
+				continue;
+			}
+			set_uniforms_set(first + i, buffer, std::get<1>(uniform_blocks[i]));
+		}
+		return;
+	}
 	ASSERT_OR_RETURN(, currentPSO != nullptr, "currentPSO == NULL");
 	for (size_t i = 0, e = uniform_blocks.size(); i < e && (first + i) < currentPSO->cbuffer_set_layout.size(); ++i)
 	{
@@ -6251,6 +7071,7 @@ void VkRoot::set_uniforms(const size_t& first, const std::vector<std::tuple<cons
 
 void VkRoot::bind_pipeline(gfx_api::pipeline_state_object* pso, bool /*notextures*/)
 {
+	ASSERT(!isComputePassActive(), "bind_pipeline during a compute pass");
 	ASSERT_OR_RETURN(, renderGraphExecuting() && hasActivePass,
 		"bind_pipeline() called outside render graph record callback");
 
@@ -6261,6 +7082,7 @@ void VkRoot::bind_pipeline(gfx_api::pipeline_state_object* pso, bool /*notexture
 	if (!newPSO)
 	{
 		// Must build this pipeline for a different render pass
+		reportPipelineBuiltOnFirstUse(pipelineInfo.createInfo, static_cast<size_t>(currentRenderPassId));
 		auto& renderPass = renderPasses[currentRenderPassId];
 		newPSO = new VkPSO(dev, physDeviceProps.limits, pipelineInfo.createInfo, renderPass.rp, renderPass.rp_compat_info, renderPass.msaaSamples, vkDynLoader, *this);
 		pipelineInfo.renderPassPSO[currentRenderPassId] = newPSO;
@@ -6336,6 +7158,11 @@ void VkRoot::rebindOpenScreenFrameResources()
 gfx_api::abstract_texture* VkRoot::getPipelineSurface(gfx_api::PipelineSurfaceId id)
 {
 	return _pipelineSurfaces.get(id);
+}
+
+uint64_t VkRoot::pipelineSurfaceGeneration(gfx_api::PipelineSurfaceId id) const
+{
+	return _pipelineSurfaces.generation(id);
 }
 
 gfx_api::PipelineSurfaceUsage VkRoot::pipelineSurfaceUsage(gfx_api::PipelineSurfaceId id) const
@@ -6438,6 +7265,8 @@ gfx_api::SurfaceCapabilityHints VkRoot::surfaceCapabilities() const
 	{
 		caps.depthSampledFormat = gfx_api::pixel_format::FORMAT_D24_UNORM_S8;
 	}
+	// (Vulkan requires RGBA16F to render as a color attachment)
+	caps.halfFloatColor = true;
 	return caps;
 }
 
@@ -6456,7 +7285,19 @@ void VkRoot::purgeFrameResources()
 
 void VkRoot::resetImageLayoutTracker()
 {
-	_frameLayoutTracker.reset();
+	// (the persistent surfaces outlive a swapchain recreate, and keep their contents: a pass reading what an earlier
+	// frame wrote to one transitions it from its tracked layout, where Undefined would let the driver discard it)
+	std::vector<gfx_api::PipelineSurfaceId> persistent;
+	gfx_api::collectPipelineSurfaceIdsByLifetime(gfx_api::SurfaceLifetimePolicy::Persistent, persistent);
+	std::vector<gfx_api::abstract_texture*> keep;
+	for (gfx_api::PipelineSurfaceId id : persistent)
+	{
+		if (gfx_api::abstract_texture* texture = _pipelineSurfaces.get(id))
+		{
+			keep.push_back(texture);
+		}
+	}
+	_frameLayoutTracker.resetKeeping(keep);
 }
 
 void VkRoot::setImageLayout(gfx_api::abstract_texture* texture, vk::ImageLayout layout)
@@ -6594,7 +7435,9 @@ void VkRoot::transitionImageLayout(vk::CommandBuffer cmdBuffer,
 		.setDstAccessMask(dstAccess);
 
 	cmdBuffer.pipelineBarrier(srcStage, dstStage, vk::DependencyFlags(), nullptr, nullptr, barrier, vkDynLoader);
-	setImageLayout(subresource, newLayout);
+	ASSERT(!uploadOwnedTextureLayout(subresource).has_value(),
+		"Upload-owned textures track their own layout and must not enter the frame layout tracker");
+	_frameLayoutTracker.setAfterBarrier(subresource, newLayout, dstStage, dstAccess);
 }
 
 void VkRoot::transitionImageLayout(vk::CommandBuffer cmdBuffer, gfx_api::abstract_texture* texture, vk::ImageLayout oldLayout,
@@ -7092,8 +7935,22 @@ void VkRoot::sealActivePassForFrameFinish()
 	}
 
 	auto& frameResources = buffering_mechanism::get_current_resources();
+	if (isComputePassActive())
+	{
+		if (frameResources.drawCmdBufferBegun)
+		{
+			perfSamplePassEnd(frameResources.drawCmdBuffer());
+			frameResources.endDrawCmdDebugLabel(perFrameResources_t::DebugLabelKind::Pass);
+		}
+		setComputePassActive(false);
+		_activePassDesc = nullptr;
+		currentComputePSO = nullptr;
+		hasActivePass = false;
+		return;
+	}
 	frameResources.drawCmdBuffer().endRenderPass(vkDynLoader);
 	perfSamplePassEnd(frameResources.drawCmdBuffer());
+	gpuPassTimingEnd(frameResources.drawCmdBuffer());
 	frameResources.endDrawCmdDebugLabel(perFrameResources_t::DebugLabelKind::Pass);
 	_activeDynamicFramebuffer = vk::Framebuffer();
 	if (_activePassTargetsSwapchain)
@@ -7123,6 +7980,7 @@ void VkRoot::sealDrawCommandBufferForPresent()
 	frameResources.endAllDrawCmdDebugLabels();
 
 	writeGpuTimingEndIfOpen(drawCmdBuffer);
+	gpuPassTimingFinishFrame();
 
 	if (_screenshotReadback.hasAwaitingRecord() && swapchainColor
 		&& _frameLayoutTracker.swapchainTouchedThisFrame())
@@ -7162,6 +8020,12 @@ void VkRoot::beginScreenFrame()
 	if (_gpuFrameTimingEnabled)
 	{
 		pollGpuFrameTimings();
+	}
+	gpuPassTimingFrameOpen = false;
+	gpuPassTimingFrameSkipped = false;
+	if (_gpuPassTimingEnabled)
+	{
+		pollGpuPassTimings();
 	}
 }
 
@@ -7220,7 +8084,7 @@ void VkRoot::warmCompiledRenderGraph(std::vector<gfx_api::RenderPassDesc>& passe
 
 	for (gfx_api::CompiledPass& compiledPass : compiledPasses)
 	{
-		if (compiledPass.skipped)
+		if (compiledPass.skipped || compiledPass.desc.kind == gfx_api::PassKind::Compute)
 		{
 			continue;
 		}
@@ -7237,6 +8101,52 @@ void VkRoot::warmCompiledRenderGraph(std::vector<gfx_api::RenderPassDesc>& passe
 		warm.renderPassLayoutId = getOrCreatePassRenderPassId(_passLayoutScratch);
 		warm.warmEpoch = epoch;
 	}
+}
+
+bool VkRoot::beginPipelinePrewarm(const gfx_api::RenderPassDesc& pass, const gfx_api::CompiledPass& compiledPass)
+{
+	ASSERT_OR_RETURN(false, !hasActivePass && !renderGraphExecuting() && !prewarmingPipelines,
+		"beginPipelinePrewarm: only between frames' recording");
+	// (the layout the graph's own frames will find for this pass: compiled the same way)
+	if (!buildPassLayoutKey(_passLayoutScratch, pass, &compiledPass))
+	{
+		return false;
+	}
+	currentRenderPassId = getOrCreatePassRenderPassId(_passLayoutScratch);
+	prewarmingPipelines = true;
+	return true;
+}
+
+void VkRoot::prewarmPipeline(gfx_api::pipeline_state_object* pso)
+{
+	ASSERT_OR_RETURN(, prewarmingPipelines, "prewarmPipeline: outside beginPipelinePrewarm / endPipelinePrewarm");
+	VkPSOId* psoId = static_cast<VkPSOId*>(pso);
+	ASSERT_OR_RETURN(, psoId != nullptr && psoId->psoID < createdPipelines.size(), "prewarmPipeline: unknown pipeline");
+	auto& pipelineInfo = createdPipelines[psoId->psoID];
+	if (pipelineInfo.renderPassPSO.size() <= currentRenderPassId)
+	{
+		pipelineInfo.renderPassPSO.resize(currentRenderPassId + 1, nullptr);
+	}
+	if (pipelineInfo.renderPassPSO[currentRenderPassId] != nullptr)
+	{
+		return; // (built for this render pass already: as it was first created, or in an earlier frame)
+	}
+	auto& renderPass = renderPasses[currentRenderPassId];
+	try
+	{
+		pipelineInfo.renderPassPSO[currentRenderPassId] = new VkPSO(dev, physDeviceProps.limits, pipelineInfo.createInfo, renderPass.rp, renderPass.rp_compat_info, renderPass.msaaSamples, vkDynLoader, *this);
+	}
+	catch (const std::exception& e)
+	{
+		// (not fatal here: its first bind builds it again, and reports)
+		debug(LOG_ERROR, "Failed to prewarm a pipeline: %s", e.what());
+	}
+}
+
+void VkRoot::endPipelinePrewarm()
+{
+	prewarmingPipelines = false;
+	currentRenderPassId = INVALID_RENDER_PASS_ID;
 }
 
 void VkRoot::resizeWarmEntries(size_t passCount)
@@ -7270,6 +8180,25 @@ const gfx_api::vk::VulkanWarmEntry& VkRoot::warmEntry(size_t graphIndex) const
 void VkRoot::beginPass(const gfx_api::RenderPassDesc& pass, const gfx_api::CompiledPass* compiledPass)
 {
 	ASSERT_OR_RETURN(, !hasActivePass, "beginPass called while another pass is active");
+	if (pass.kind == gfx_api::PassKind::Compute)
+	{
+		ASSERT_OR_RETURN(, pass.colorAttachments.empty() && !pass.depthAttachment.has_value() && !pass.resolveAttachment.has_value(),
+			"Compute pass cannot have graphics attachments");
+		setComputePassActive(true);
+		_activePassDesc = &pass;
+		hasActivePass = true;
+		auto& frameResources = buffering_mechanism::get_current_resources();
+		frameResources.ensureDrawCmdBufferBegun();
+		frameHasDrawCommands = true;
+		vk::CommandBuffer drawCmdBuffer = frameResources.drawCmdBuffer();
+		writeGpuTimingBeginIfNeeded(drawCmdBuffer);
+		frameResources.beginDrawCmdDebugLabel(perFrameResources_t::DebugLabelKind::Pass,
+			(!pass.debugName.empty()) ? pass.debugName.c_str() : "Compute pass");
+		perfSamplePassBegin(drawCmdBuffer, pass.debugName);
+		return;
+	}
+	setComputePassActive(false);
+	_activePassDesc = &pass;
 	ASSERT_OR_RETURN(, pass.viewportSize.has_value(), "Pass requires resolved viewportSize");
 	ASSERT_OR_RETURN(, !pass.colorAttachments.empty()
 		|| (pass.depthAttachment.has_value() && pass.depthAttachment->texture != nullptr),
@@ -7280,6 +8209,7 @@ void VkRoot::beginPass(const gfx_api::RenderPassDesc& pass, const gfx_api::Compi
 
 	const uint32_t passWidth = pass.viewportSize->first;
 	const uint32_t passHeight = pass.viewportSize->second;
+	_activePassExtent = vk::Extent2D(passWidth, passHeight);
 
 	size_t renderPassId = INVALID_RENDER_PASS_ID;
 	if (compiledPass != nullptr)
@@ -7309,6 +8239,7 @@ void VkRoot::beginPass(const gfx_api::RenderPassDesc& pass, const gfx_api::Compi
 	buffering_mechanism::get_current_resources().beginDrawCmdDebugLabel(perFrameResources_t::DebugLabelKind::Pass,
 		(!pass.debugName.empty()) ? pass.debugName.c_str() : "Render pass");
 	perfSamplePassBegin(drawCmdBuffer, pass.debugName);
+	gpuPassTimingBegin(drawCmdBuffer);
 
 	_fboAttachmentsScratch.clear();
 	const size_t resolveAttachmentCount = pass.resolveAttachment.has_value() ? 1 : 0;
@@ -7381,9 +8312,36 @@ void VkRoot::beginPass(const gfx_api::RenderPassDesc& pass, const gfx_api::Compi
 void VkRoot::endPass(const gfx_api::CompiledPass* compiledPass)
 {
 	ASSERT_OR_RETURN(, hasActivePass, "endPass called without an active pass");
+	if (isComputePassActive())
+	{
+		auto& frameResources = buffering_mechanism::get_current_resources();
+		if (frameResources.drawCmdBufferBegun)
+		{
+			perfSamplePassEnd(frameResources.drawCmdBuffer());
+			frameResources.endDrawCmdDebugLabel(perFrameResources_t::DebugLabelKind::Pass);
+			// Attachment writes get no pre-pass barrier, and the render passes' incoming dependencies don't cover compute.
+			if (_activePassDesc != nullptr && !_activePassDesc->sampledInputs.empty())
+			{
+				frameResources.drawCmdBuffer().pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests
+						| vk::PipelineStageFlagBits::eColorAttachmentOutput,
+					vk::DependencyFlags(), nullptr, nullptr, nullptr, vkDynLoader);
+			}
+		}
+		if (compiledPass != nullptr)
+		{
+			applyCompiledPostPassLayouts(*compiledPass);
+		}
+		setComputePassActive(false);
+		_activePassDesc = nullptr;
+		hasActivePass = false;
+		currentComputePSO = nullptr;
+		return;
+	}
 
 	buffering_mechanism::get_current_resources().drawCmdBuffer().endRenderPass(vkDynLoader);
 	perfSamplePassEnd(buffering_mechanism::get_current_resources().drawCmdBuffer());
+	gpuPassTimingEnd(buffering_mechanism::get_current_resources().drawCmdBuffer());
 	buffering_mechanism::get_current_resources().endDrawCmdDebugLabel(perFrameResources_t::DebugLabelKind::Pass);
 	_activeDynamicFramebuffer = vk::Framebuffer();
 	if (_activePassTargetsSwapchain)
@@ -7414,6 +8372,7 @@ void VkRoot::endPass(const gfx_api::CompiledPass* compiledPass)
 	currentRenderPassId = INVALID_RENDER_PASS_ID;
 	currentPSO = nullptr;
 	hasActivePass = false;
+	_activePassDesc = nullptr;
 	_activePassTargetsSwapchain = false;
 }
 
@@ -7528,23 +8487,441 @@ void VkRoot::destroyGpuTimingQueryPool()
 	_gpuFrameTimingEnabled = false;
 }
 
-bool VkRoot::supportsPresentationTiming() const
+// MARK: GPU pass timing (setGpuPassTimingEnabled)
+//
+// Every frame: a timestamp at the start and end of each render pass (execution batch), read back a few frames
+// later without waiting. The slot's queries are reset in the copy stream, which is submitted ahead of the frame's
+// draw command buffer (as for the performance sample).
+
+bool VkRoot::setGpuPassTimingEnabled(bool enabled)
 {
-	return hasDisplayTiming;
+	if (!hasGpuTimestampSupport || !dev)
+	{
+		_gpuPassTimingEnabled = false;
+		return !enabled;
+	}
+	if (enabled == _gpuPassTimingEnabled)
+	{
+		return true;
+	}
+	if (enabled && !gpuPassTimingQueryPool)
+	{
+		try {
+			gpuPassTimingQueryPool = dev.createQueryPool(
+				vk::QueryPoolCreateInfo()
+					.setQueryType(vk::QueryType::eTimestamp)
+					.setQueryCount(static_cast<uint32_t>(2 * GPU_PASS_TIMING_MAX_PASSES * GPU_PASS_TIMING_SLOTS))
+				, nullptr, vkDynLoader);
+		}
+		catch (const vk::SystemError& e)
+		{
+			debug(LOG_ERROR, "Failed to create the pass timing query pool: %s", e.what());
+			return false;
+		}
+	}
+	if (!enabled)
+	{
+		// (the pool is kept until shutdown: in flight command buffers may still reference it)
+		for (auto& slot : gpuPassTimingSlots)
+		{
+			slot = GpuPassTimingSlot();
+		}
+		gpuPassTimingWriteIdx = 0;
+		gpuPassTimingReadIdx = 0;
+		gpuPassTimingFrameOpen = false;
+		_lastGpuPassTimings = nullopt;
+	}
+	_gpuPassTimingEnabled = enabled;
+	return true;
 }
 
-void VkRoot::attachPresentTiming(vk::PresentInfoKHR& presentInfo, vk::PresentTimesInfoGOOGLE& timesInfo, vk::PresentTimeGOOGLE& time)
+void VkRoot::destroyGpuPassTimingQueryPool()
 {
-	if (!hasDisplayTiming)
+	if (gpuPassTimingQueryPool && dev)
+	{
+		dev.destroyQueryPool(gpuPassTimingQueryPool, nullptr, vkDynLoader);
+	}
+	gpuPassTimingQueryPool = vk::QueryPool();
+	for (auto& slot : gpuPassTimingSlots)
+	{
+		slot = GpuPassTimingSlot();
+	}
+	gpuPassTimingWriteIdx = 0;
+	gpuPassTimingReadIdx = 0;
+	gpuPassTimingFrameOpen = false;
+	_gpuPassTimingEnabled = false;
+}
+
+void VkRoot::gpuPassTimingBegin(vk::CommandBuffer cmdBuffer)
+{
+	if (!_gpuPassTimingEnabled || !gpuPassTimingQueryPool || gpuPassTimingFrameSkipped || !_screenFrameOpen)
 	{
 		return;
 	}
-	++presentIdCounter;
-	// desiredPresentTime 0: present as soon as possible, as without the extension
-	time = vk::PresentTimeGOOGLE(static_cast<uint32_t>(presentIdCounter), 0);
-	timesInfo = vk::PresentTimesInfoGOOGLE(1, &time);
-	timesInfo.setPNext(presentInfo.pNext);
-	presentInfo.setPNext(&timesInfo);
+	auto& slot = gpuPassTimingSlots[gpuPassTimingWriteIdx];
+	const uint32_t first = static_cast<uint32_t>(2 * GPU_PASS_TIMING_MAX_PASSES * gpuPassTimingWriteIdx);
+	if (!gpuPassTimingFrameOpen)
+	{
+		if (slot.inFlight)
+		{
+			gpuPassTimingFrameSkipped = true; // the ring is full
+			return;
+		}
+		transferRecorder().cmd().resetQueryPool(gpuPassTimingQueryPool, first, static_cast<uint32_t>(2 * GPU_PASS_TIMING_MAX_PASSES), vkDynLoader);
+		slot.names.clear();
+		slot.frameNum = frameNum;
+		gpuPassTimingFrameOpen = true;
+	}
+	slot.passOpen = false;
+	if (slot.names.size() >= GPU_PASS_TIMING_MAX_PASSES)
+	{
+		return;
+	}
+	cmdBuffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, gpuPassTimingQueryPool,
+		first + static_cast<uint32_t>(2 * slot.names.size()), vkDynLoader);
+	slot.names.push_back(_gpuPassTimingBatchName.empty() ? std::string("(unnamed pass)") : _gpuPassTimingBatchName);
+	slot.passOpen = true;
+}
+
+void VkRoot::gpuPassTimingEnd(vk::CommandBuffer cmdBuffer)
+{
+	if (!gpuPassTimingFrameOpen)
+	{
+		return;
+	}
+	auto& slot = gpuPassTimingSlots[gpuPassTimingWriteIdx];
+	if (!slot.passOpen)
+	{
+		return;
+	}
+	const uint32_t first = static_cast<uint32_t>(2 * GPU_PASS_TIMING_MAX_PASSES * gpuPassTimingWriteIdx);
+	cmdBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, gpuPassTimingQueryPool,
+		first + static_cast<uint32_t>(2 * slot.names.size() - 1), vkDynLoader);
+	slot.passOpen = false;
+}
+
+void VkRoot::gpuPassTimingFinishFrame()
+{
+	if (!gpuPassTimingFrameOpen)
+	{
+		return;
+	}
+	auto& slot = gpuPassTimingSlots[gpuPassTimingWriteIdx];
+	if (slot.passOpen)
+	{
+		// (a pass left open has no end timestamp: drop it, as waiting on an unwritten query never returns)
+		slot.names.pop_back();
+		slot.passOpen = false;
+	}
+	gpuPassTimingFrameOpen = false;
+	if (slot.names.empty())
+	{
+		return;
+	}
+	slot.inFlight = true;
+	gpuPassTimingWriteIdx = (gpuPassTimingWriteIdx + 1) % GPU_PASS_TIMING_SLOTS;
+}
+
+void VkRoot::pollGpuPassTimings()
+{
+	if (!gpuPassTimingQueryPool)
+	{
+		return;
+	}
+	std::vector<uint64_t> results;
+	while (gpuPassTimingSlots[gpuPassTimingReadIdx].inFlight)
+	{
+		auto& slot = gpuPassTimingSlots[gpuPassTimingReadIdx];
+		const uint32_t first = static_cast<uint32_t>(2 * GPU_PASS_TIMING_MAX_PASSES * gpuPassTimingReadIdx);
+		const uint32_t count = static_cast<uint32_t>(2 * slot.names.size());
+		// per query: its value, and its availability (non zero once the result has landed)
+		results.assign(2 * count, 0);
+		const vk::Result queryResult = dev.getQueryPoolResults(gpuPassTimingQueryPool, first, count,
+			results.size() * sizeof(uint64_t), results.data(), 2 * sizeof(uint64_t),
+			vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability, vkDynLoader);
+		bool available = (queryResult == vk::Result::eSuccess);
+		for (uint32_t q = 0; available && q < count; ++q)
+		{
+			available = results[2 * q + 1] != 0;
+		}
+		if (!available)
+		{
+			// drop very old measurements so a frame that was never submitted cannot wedge the ring
+			if (frameNum > slot.frameNum + 64)
+			{
+				slot.inFlight = false;
+				gpuPassTimingReadIdx = (gpuPassTimingReadIdx + 1) % GPU_PASS_TIMING_SLOTS;
+				continue;
+			}
+			break;
+		}
+		gfx_api::context::GpuPassTimings timings;
+		timings.frameNum = slot.frameNum;
+		timings.names = slot.names;
+		timings.durationsNs.reserve(slot.names.size());
+		timings.startsNs.reserve(slot.names.size());
+		const uint64_t firstTicks = results.empty() ? 0 : (results[0] & gpuTimestampMask);
+		for (size_t i = 0; i < slot.names.size(); ++i)
+		{
+			const uint64_t beginTicks = results[4 * i] & gpuTimestampMask;
+			const uint64_t endTicks = results[4 * i + 2] & gpuTimestampMask;
+			const uint64_t deltaTicks = (endTicks - beginTicks) & gpuTimestampMask;
+			timings.durationsNs.push_back(static_cast<uint64_t>(static_cast<double>(deltaTicks) * static_cast<double>(gpuTimestampPeriod)));
+			const uint64_t sinceFirstTicks = (beginTicks - firstTicks) & gpuTimestampMask;
+			timings.startsNs.push_back(static_cast<uint64_t>(static_cast<double>(sinceFirstTicks) * static_cast<double>(gpuTimestampPeriod)));
+		}
+		_lastGpuPassTimings = std::move(timings);
+		slot.inFlight = false;
+		gpuPassTimingReadIdx = (gpuPassTimingReadIdx + 1) % GPU_PASS_TIMING_SLOTS;
+	}
+}
+
+bool VkRoot::supportsPresentationTiming() const
+{
+	return presentTimingMode != PresentTimingMode::None;
+}
+
+void VkRoot::logPresentTimingMode()
+{
+	static PresentTimingMode lastLogged = PresentTimingMode::None;
+	static bool loggedOnce = false;
+	if (loggedOnce && presentTimingMode == lastLogged)
+	{
+		return;
+	}
+	loggedOnce = true;
+	lastLogged = presentTimingMode;
+	switch (presentTimingMode)
+	{
+		case PresentTimingMode::PresentTimingEXT:
+		{
+#if WZ_VK_PRESENT_TIMING_EXT
+			const char *stage = (presentTimingStage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT) ? "first pixel visible"
+				: (presentTimingStage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT) ? "first pixel out" : "request dequeued";
+			debug(LOG_INFO, "Presentation timing feedback: VK_EXT_present_timing (%s)", stage);
+#endif
+			break;
+		}
+		case PresentTimingMode::DisplayTimingGOOGLE:
+			debug(LOG_INFO, "Presentation timing feedback: VK_GOOGLE_display_timing");
+			break;
+		case PresentTimingMode::None:
+			debug(LOG_INFO, "Presentation timing feedback: not available (frame pacing uses measured times only)");
+			break;
+	}
+}
+
+#if WZ_VK_PRESENT_TIMING_EXT
+static constexpr uint32_t kPresentTimingQueueSize = 16;  ///< result slots on the swapchain
+static constexpr size_t kPresentTimingResultsMax = 256;  ///< results kept when nobody collects them
+
+/// Whether the surface supports VK_EXT_present_timing with a stage that tells when frames reach the display.
+/// If so, picks the stage and returns the swapchain create flags it needs.
+bool VkRoot::queryPresentTimingSurfaceSupport(vk::SwapchainCreateFlagsKHR& flags)
+{
+	if (!vkDynLoader.vkGetPhysicalDeviceSurfaceCapabilities2KHR)
+	{
+		return false;
+	}
+	VkPhysicalDeviceSurfaceInfo2KHR surfaceInfo = {};
+	surfaceInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+	surfaceInfo.surface = static_cast<VkSurfaceKHR>(surface);
+	VkSurfaceCapabilitiesPresentId2KHR presentId2Caps = {};
+	presentId2Caps.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR;
+	VkPresentTimingSurfaceCapabilitiesEXT timingCaps = {};
+	timingCaps.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT;
+	timingCaps.pNext = &presentId2Caps;
+	VkSurfaceCapabilities2KHR caps2 = {};
+	caps2.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+	caps2.pNext = &timingCaps;
+	if (vkDynLoader.vkGetPhysicalDeviceSurfaceCapabilities2KHR(static_cast<VkPhysicalDevice>(physicalDevice), &surfaceInfo, &caps2) != VK_SUCCESS)
+	{
+		return false;
+	}
+	if (!timingCaps.presentTimingSupported || !presentId2Caps.presentId2Supported)
+	{
+		return false;
+	}
+	// The stage nearest the display.
+	// QUEUE_OPERATIONS_END (always supported) only says when the GPU finished.
+	presentTimingStage = 0;
+	for (VkPresentStageFlagsEXT stage : {VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT})
+	{
+		if (timingCaps.presentStageQueries & stage)
+		{
+			presentTimingStage = stage;
+			break;
+		}
+	}
+	if (presentTimingStage == 0)
+	{
+		return false;
+	}
+	flags = vk::SwapchainCreateFlagsKHR(VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR);
+	return true;
+}
+
+/// Allocates the result queue on the new swapchain and picks the time domain.
+/// On success, switches presentTimingMode to VK_EXT_present_timing for this swapchain.
+void VkRoot::setupPresentTimingSwapchain()
+{
+	if (!vkDynLoader.vkSetSwapchainPresentTimingQueueSizeEXT || !vkDynLoader.vkGetSwapchainTimeDomainPropertiesEXT
+		|| !vkDynLoader.vkGetPastPresentationTimingEXT || !vkDynLoader.vkGetSwapchainTimingPropertiesEXT)
+	{
+		return;
+	}
+	const VkDevice device = static_cast<VkDevice>(dev);
+	const VkSwapchainKHR chain = static_cast<VkSwapchainKHR>(swapchain);
+	if (vkDynLoader.vkSetSwapchainPresentTimingQueueSizeEXT(device, chain, kPresentTimingQueueSize) != VK_SUCCESS)
+	{
+		debug(LOG_3D, "vkSetSwapchainPresentTimingQueueSizeEXT failed");
+		return;
+	}
+	presentTimingQueueSize = kPresentTimingQueueSize;
+
+	VkSwapchainTimeDomainPropertiesEXT domainProps = {};
+	domainProps.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT;
+	if (vkDynLoader.vkGetSwapchainTimeDomainPropertiesEXT(device, chain, &domainProps, nullptr) != VK_SUCCESS || domainProps.timeDomainCount == 0)
+	{
+		debug(LOG_3D, "vkGetSwapchainTimeDomainPropertiesEXT reported no time domains");
+		return;
+	}
+	std::vector<VkTimeDomainKHR> domains(domainProps.timeDomainCount);
+	std::vector<uint64_t> domainIds(domainProps.timeDomainCount);
+	domainProps.pTimeDomains = domains.data();
+	domainProps.pTimeDomainIds = domainIds.data();
+	const VkResult result = vkDynLoader.vkGetSwapchainTimeDomainPropertiesEXT(device, chain, &domainProps, nullptr);
+	if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || domainProps.timeDomainCount == 0)
+	{
+		return;
+	}
+	// Only differences between reports are used, so any domain that stays the same will do.
+	// Prefer the one shared by all stages of the swapchain.
+	size_t chosen = 0;
+	for (VkTimeDomainKHR preferred : {VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT, VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT})
+	{
+		const auto it = std::find(domains.begin(), domains.begin() + domainProps.timeDomainCount, preferred);
+		if (it != domains.begin() + domainProps.timeDomainCount)
+		{
+			chosen = static_cast<size_t>(it - domains.begin());
+			break;
+		}
+	}
+	presentTimingDomainId = domainIds[chosen];
+	presentTimingMode = PresentTimingMode::PresentTimingEXT;
+}
+
+/// Reads the complete results into presentTimingResults, freeing their slots in the swapchain's result queue.
+/// Called before every present.
+void VkRoot::readPastPresentationTimingsEXT()
+{
+	if (presentTimingMode != PresentTimingMode::PresentTimingEXT || !swapchain || presentTimingOutstanding == 0)
+	{
+		return;
+	}
+	VkPastPresentationTimingInfoEXT info = {};
+	info.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT;
+	info.swapchain = static_cast<VkSwapchainKHR>(swapchain);
+
+	VkPastPresentationTimingEXT timings[kPresentTimingQueueSize];
+	VkPresentStageTimeEXT stages[kPresentTimingQueueSize];
+	for (int round = 0; round < 4; ++round)
+	{
+		for (uint32_t i = 0; i < kPresentTimingQueueSize; ++i)
+		{
+			timings[i] = {};
+			timings[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+			timings[i].presentStageCount = 1; // one stage is queried per present
+			timings[i].pPresentStages = &stages[i];
+			stages[i] = {};
+		}
+		VkPastPresentationTimingPropertiesEXT props = {};
+		props.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT;
+		props.presentationTimingCount = kPresentTimingQueueSize;
+		props.pPresentationTimings = timings;
+		const VkResult result = vkDynLoader.vkGetPastPresentationTimingEXT(static_cast<VkDevice>(dev), &info, &props);
+		if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+		{
+			return;
+		}
+		presentTimingPropertiesCounter = props.timingPropertiesCounter;
+		const uint32_t count = std::min(props.presentationTimingCount, kPresentTimingQueueSize);
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const VkPastPresentationTimingEXT& timing = timings[i];
+			if (!timing.reportComplete)
+			{
+				continue;
+			}
+			if (presentTimingOutstanding > 0)
+			{
+				--presentTimingOutstanding;
+			}
+			// A stage the present never reached (ex. a frame replaced before it was shown) reports 0
+			if (timing.presentId == 0 || timing.timeDomainId != presentTimingDomainId || timing.presentStageCount == 0 || stages[i].time == 0)
+			{
+				continue;
+			}
+			if (presentTimingResults.size() >= kPresentTimingResultsMax)
+			{
+				presentTimingResults.erase(presentTimingResults.begin());
+			}
+			presentTimingResults.push_back(gfx_api::context::PresentationTiming{timing.presentId, stages[i].time});
+		}
+		if (result != VK_INCOMPLETE)
+		{
+			break;
+		}
+	}
+}
+#endif // WZ_VK_PRESENT_TIMING_EXT
+
+void VkRoot::attachPresentTiming(vk::PresentInfoKHR& presentInfo, PresentTimingChain& chain)
+{
+	switch (presentTimingMode)
+	{
+		case PresentTimingMode::None:
+			return;
+		case PresentTimingMode::DisplayTimingGOOGLE:
+			++presentIdCounter;
+			// desiredPresentTime 0: present as soon as possible, as without the extension
+			chain.timeGOOGLE = vk::PresentTimeGOOGLE(static_cast<uint32_t>(presentIdCounter), 0);
+			chain.timesGOOGLE = vk::PresentTimesInfoGOOGLE(1, &chain.timeGOOGLE);
+			chain.timesGOOGLE.setPNext(presentInfo.pNext);
+			presentInfo.setPNext(&chain.timesGOOGLE);
+			return;
+		case PresentTimingMode::PresentTimingEXT:
+		{
+#if WZ_VK_PRESENT_TIMING_EXT
+			// Read the completed results first, which frees their slots, and only ask for this present's timing if a
+			// slot is left: presenting with a full result queue is an error
+			readPastPresentationTimingsEXT();
+			const bool query = presentTimingOutstanding < presentTimingQueueSize;
+			chain.presentId = ++presentIdCounter;
+			chain.presentId2 = {};
+			chain.presentId2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+			chain.presentId2.pNext = presentInfo.pNext;
+			chain.presentId2.swapchainCount = 1;
+			chain.presentId2.pPresentIds = &chain.presentId;
+			chain.timingInfo = {};
+			chain.timingInfo.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
+			chain.timingInfo.targetTime = 0; // present as soon as possible, as without the extension
+			chain.timingInfo.timeDomainId = presentTimingDomainId;
+			chain.timingInfo.presentStageQueries = query ? presentTimingStage : 0;
+			chain.timingsInfo = {};
+			chain.timingsInfo.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
+			chain.timingsInfo.pNext = &chain.presentId2;
+			chain.timingsInfo.swapchainCount = 1;
+			chain.timingsInfo.pTimingInfos = &chain.timingInfo;
+			presentInfo.setPNext(&chain.timingsInfo);
+			if (query)
+			{
+				++presentTimingOutstanding;
+			}
+#endif
+			return;
+		}
+	}
 }
 
 uint64_t VkRoot::lastPresentId() const
@@ -7554,7 +8931,20 @@ uint64_t VkRoot::lastPresentId() const
 
 void VkRoot::getPresentationTimings(std::vector<gfx_api::context::PresentationTiming>& out)
 {
-	if (!hasDisplayTiming || !swapchain || !dev)
+	if (!swapchain || !dev)
+	{
+		return;
+	}
+#if WZ_VK_PRESENT_TIMING_EXT
+	if (presentTimingMode == PresentTimingMode::PresentTimingEXT)
+	{
+		readPastPresentationTimingsEXT();
+		out.insert(out.end(), presentTimingResults.begin(), presentTimingResults.end());
+		presentTimingResults.clear();
+		return;
+	}
+#endif
+	if (presentTimingMode != PresentTimingMode::DisplayTimingGOOGLE)
 	{
 		return;
 	}
@@ -7589,7 +8979,32 @@ void VkRoot::getPresentationTimings(std::vector<gfx_api::context::PresentationTi
 
 uint64_t VkRoot::refreshDurationNs()
 {
-	if (!hasDisplayTiming || !swapchain || !dev)
+	if (!swapchain || !dev)
+	{
+		return 0;
+	}
+#if WZ_VK_PRESENT_TIMING_EXT
+	if (presentTimingMode == PresentTimingMode::PresentTimingEXT)
+	{
+		// Unknown until the first present on some platforms, and may change: re-query until known, and whenever the
+		// results report a new timingPropertiesCounter
+		if (refreshDurationSwapchain != swapchain || !refreshTimingKnown || refreshDurationCounter != presentTimingPropertiesCounter)
+		{
+			VkSwapchainTimingPropertiesEXT props = {};
+			props.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT;
+			uint64_t counter = 0;
+			const VkResult result = vkDynLoader.vkGetSwapchainTimingPropertiesEXT(static_cast<VkDevice>(dev), static_cast<VkSwapchainKHR>(swapchain), &props, &counter);
+			refreshTimingKnown = (result == VK_SUCCESS && props.refreshDuration != 0);
+			// With variable refresh, refreshDuration is only the shortest possible interval
+			const bool fixedRate = props.refreshInterval != UINT64_MAX;
+			refreshDurationCachedNs = (refreshTimingKnown && fixedRate) ? props.refreshDuration : 0;
+			refreshDurationCounter = presentTimingPropertiesCounter;
+			refreshDurationSwapchain = swapchain;
+		}
+		return refreshDurationCachedNs;
+	}
+#endif
+	if (presentTimingMode != PresentTimingMode::DisplayTimingGOOGLE)
 	{
 		return 0;
 	}
@@ -7601,6 +9016,18 @@ uint64_t VkRoot::refreshDurationNs()
 		refreshDurationSwapchain = swapchain;
 	}
 	return refreshDurationCachedNs;
+}
+
+void VkRoot::disablePresentTimingEXT()
+{
+#if WZ_VK_PRESENT_TIMING_EXT
+	hasPresentTimingEXT = false;
+	if (presentTimingMode == PresentTimingMode::PresentTimingEXT)
+	{
+		presentTimingMode = hasDisplayTiming ? PresentTimingMode::DisplayTimingGOOGLE : PresentTimingMode::None;
+		logPresentTimingMode();
+	}
+#endif
 }
 
 void VkRoot::pollGpuFrameTimings()
@@ -7814,6 +9241,28 @@ void VkRoot::set_polygon_offset(const float& factor, const float& units)
 	// vkCmdSetDepthBias takes (constantFactor, clamp, slopeFactor) - the reverse
 	// of this function's glPolygonOffset-style (factor, units) order
 	buffering_mechanism::get_current_resources().currentDrawCmdBuffer()->setDepthBias(units, (physDeviceFeatures.depthBiasClamp) ? 1.0f : 0.f, factor, vkDynLoader);
+}
+
+void VkRoot::set_ui_scissor(const optional<glm::vec4>& normalizedRect)
+{
+	if (!hasActivePass || _activePassExtent.width == 0 || _activePassExtent.height == 0)
+	{
+		return;
+	}
+	vk::Rect2D scissor = vk::Rect2D().setExtent(_activePassExtent);
+	if (normalizedRect.has_value())
+	{
+		const glm::vec4 &rect = normalizedRect.value();
+		const float width = static_cast<float>(_activePassExtent.width);
+		const float height = static_cast<float>(_activePassExtent.height);
+		const int32_t x0 = std::max(static_cast<int32_t>(std::floor(rect.x * width)), 0);
+		const int32_t y0 = std::max(static_cast<int32_t>(std::floor(rect.y * height)), 0);
+		const int32_t x1 = std::min(static_cast<int32_t>(std::ceil(rect.z * width)), static_cast<int32_t>(_activePassExtent.width));
+		const int32_t y1 = std::min(static_cast<int32_t>(std::ceil(rect.w * height)), static_cast<int32_t>(_activePassExtent.height));
+		scissor = vk::Rect2D(vk::Offset2D(x0, y0), vk::Extent2D(static_cast<uint32_t>(std::max(x1 - x0, 0)), static_cast<uint32_t>(std::max(y1 - y0, 0))));
+	}
+	const auto scissors = std::array<vk::Rect2D, 1> { scissor };
+	buffering_mechanism::get_current_resources().currentDrawCmdBuffer()->setScissor(0, scissors, vkDynLoader);
 }
 
 void VkRoot::set_depth_range(const float& min, const float& max)
@@ -8211,6 +9660,16 @@ std::string VkRoot::calculateFormattedRendererInfoString() const
 	return std::string("Vulkan ") + VkhInfo::vulkan_apiversion_to_string(physDeviceProps.apiVersion) + " (" + static_cast<const char*>(physDeviceProps.deviceName) + ")";
 }
 
+gfx_api::BackendInfoForDisplay VkRoot::getBackendInfoForDisplay()
+{
+	gfx_api::BackendInfoForDisplay info;
+	info.backend = "Vulkan";
+	info.version = std::to_string(VK_VERSION_MAJOR(physDeviceProps.apiVersion)) + "." + std::to_string(VK_VERSION_MINOR(physDeviceProps.apiVersion));
+	info.renderer = static_cast<const char*>(physDeviceProps.deviceName);
+	info.estimatedVRAMinMiB = get_estimated_vram_mb(false);
+	return info;
+}
+
 bool VkRoot::getScreenshot(std::function<void (std::unique_ptr<iV_Image>)> callback)
 {
 	if (!callback)
@@ -8318,6 +9777,20 @@ bool VkRoot::setShadowConstants(gfx_api::lighting_constants newValues)
 		}
 	}
 
+	for (auto& entry : createdComputePipelines)
+	{
+		if (entry.pso == nullptr || entry.createInfo == nullptr)
+		{
+			continue;
+		}
+		if (gfx_api::shader_catalog(entry.createInfo->shader_mode).spec_constants == 0)
+		{
+			continue;
+		}
+		retireComputePSO(entry.pso);
+		entry.pso = new VkComputePSO(dev, physDeviceProps.limits, *entry.createInfo, vkDynLoader, *this);
+	}
+
 	return true;
 }
 
@@ -8340,6 +9813,15 @@ bool VkRoot::debugRecompileAllPipelines()
 			buffering_mechanism::get_current_resources().pso_to_delete.emplace_back(pipeline);
 			pipelineInfo.renderPassPSO[renderPassId] = new VkPSO(dev, physDeviceProps.limits, pipelineInfo.createInfo, renderPass.rp, renderPass.rp_compat_info, renderPass.msaaSamples, vkDynLoader, *this);
 		}
+	}
+	for (auto& entry : createdComputePipelines)
+	{
+		if (entry.pso == nullptr || entry.createInfo == nullptr)
+		{
+			continue;
+		}
+		retireComputePSO(entry.pso);
+		entry.pso = new VkComputePSO(dev, physDeviceProps.limits, *entry.createInfo, vkDynLoader, *this);
 	}
 	return true;
 }

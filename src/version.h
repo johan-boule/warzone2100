@@ -30,6 +30,11 @@
 
 const char *version_getVersionString();
 const char *version_getVersionStringForDisplay();
+// The tag (release builds), else the branch, else the detached-state extra info
+// (version_getVersionString() without the commit hash)
+const char *version_getBuildIdentifier();
+// The abbreviated commit hash (may be empty, ex. non-VCS source builds)
+const char *version_getShortCommitHash();
 const char *version_getFormattedVersionString(bool translated = true); // not thread-safe
 std::string version_getVersionedAppDirFolderName();
 std::string version_getVersionedModsFolderPath(std::string subFolders = "");
@@ -44,6 +49,7 @@ std::string version_getBuildIdentifierReleaseString();
 std::string version_getBuildIdentifierReleaseEnvironment();
 
 std::string version_getHTTPUserAgentString();
+std::string version_getOriginUserAgentString();
 std::string version_getHTTPOriginString();
 std::string version_getHTTPRefererString();
 

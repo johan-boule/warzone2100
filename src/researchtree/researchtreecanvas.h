@@ -135,9 +135,12 @@ public:
 protected:
 	void display(int xOffset, int yOffset) override;
 	void run(W_CONTEXT *psContext) override;
+	bool acceptsTouchTransform() const override { return true; }
+	void touchTransform(const TouchTransformUpdate &update) override;
 	void geometryChanged() override;
 	void released(W_CONTEXT *psContext, WIDGET_KEY key) override;
 	void highlightLost() override;
+	void pressCancelled(WIDGET_KEY key) override;
 
 	bool capturesMouseDrag(WIDGET_KEY key) override { return key == WKEY_PRIMARY; }
 	void mouseDragged(WIDGET_KEY key, W_CONTEXT *start, W_CONTEXT *current) override;
@@ -207,7 +210,6 @@ private:
 	// The middle of one step's pip, in layout coordinates
 	Vector2f pipCenter(uint32_t unit, size_t member) const;
 	void applyGamepadZoom();
-	void applyGestureInput();
 	// The step a progression has reached, which is what its fill summarizes.
 	// (What a panel describes and acts on is whichever step is being pointed at.)
 	optional<uint16_t> actionableTopic(uint32_t unit) const;
@@ -283,7 +285,7 @@ private:
 	BatchedMultiRectRenderer m_rectBatch;
 	std::shared_ptr<WIDGET> m_detailAnchor;
 	std::shared_ptr<PopoverWidget> m_detailPopover;
-	std::shared_ptr<WzResearchDetailContents> m_detailContents;
+	std::shared_ptr<DetailPanelContents> m_detailContents;
 	std::shared_ptr<PopoverWidget> m_labPicker;
 	uint32_t m_lastCanvasMoveTime = 0;
 	uint32_t m_lastStateRefresh = 0;

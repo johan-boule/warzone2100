@@ -45,6 +45,8 @@
 #include "loop.h"
 #include "gamestate_serialize.h"
 #include "gamestate_harness.h"
+#include "hud/hudgeometrydump.h"
+#include "hud/intel/intelpanel.h"
 #include "movebench.h"
 #include "pathbench.h"
 #include "corridordump.h"
@@ -101,7 +103,7 @@
 #include "scores.h"
 #include "clparse.h"
 #include "gamehistorylogger.h"
-#include "profiling.h"
+#include "lib/framework/profiling.h"
 #include "wzapi.h"
 
 #include "warzoneconfig.h"
@@ -173,28 +175,6 @@ static void resetVideoSkipStates()
 	videoTimeSkipState.canSkip = false;
 }
 
-// A save from the in-game save menu, at the next safe point (see gamestate_capture.h):
-// now, unless a networked game is waiting for a player's messages for the next tick.
-static void saveGameFromMenu(const std::string &path)
-{
-	requestGameStateCapture([path]() {
-		char msgbuffer[256] = {'\0'};
-		if (saveGame(path.c_str(), GTYPE_SAVE_MIDMISSION))
-		{
-			sstrcpy(msgbuffer, _("GAME SAVED: "));
-			sstrcat(msgbuffer, savegameWithoutExtension(path.c_str()));
-			addConsoleMessage(msgbuffer, LEFT_JUSTIFY, NOTIFY_MESSAGE);
-		}
-		else
-		{
-			ASSERT(false, "saveGame(\"%s\") failed", path.c_str());
-			sstrcpy(msgbuffer, _("Could not save game!"));
-			addConsoleMessage(msgbuffer, LEFT_JUSTIFY, NOTIFY_MESSAGE);
-			deleteSaveGame_classic(path.c_str());
-		}
-	});
-}
-
 static GAMECODE renderLoop()
 {
 	WZ_PROFILE_SCOPE(renderLoop);
@@ -215,9 +195,13 @@ static GAMECODE renderLoop()
 		/* Always refresh the widgets' backing stores if needed, even if we don't process clicks below */
 		intDoScreenRefresh();
 		gamestate::harness::afterScreenRefresh();
+		hudGeometryDumpFrame();
 
 		/* Run the in game interface and see if it grabbed any mouse clicks */
-		if (!getRotActive() && getWidgetsStatus() && dragBox3D.status != DRAG_DRAGGING && wallDrag.status != DRAG_DRAGGING)
+		// (a box or wall dragged by touch leaves the interface running for the other hand)
+		const bool mouseDragging = (dragBox3D.status == DRAG_DRAGGING || wallDrag.status == DRAG_DRAGGING)
+			&& inputActiveSource() != InputSource::Touch;
+		if (!getRotActive() && getWidgetsStatus() && !mouseDragging)
 		{
 			intRetVal = intRunWidgets();
 			screen_FlipIfBackDropTransition();
@@ -252,7 +236,7 @@ static GAMECODE renderLoop()
 				multiPlayerLoop();
 			}
 
-			for (unsigned i = 0; i < MAX_PLAYERS; i++)
+			for (unsigned i = 0; i < MAX_PLAYERS && !headlessGameMode(); i++)  // (display only, see droidUpdate())
 			{
 				for (DROID *psCurr : gameWorld.objects.droids[i])
 				{
@@ -282,51 +266,7 @@ static GAMECODE renderLoop()
 			displayRenderLoop();
 		}
 
-		if (!bLoadSaveUp)
-		{
-			WidgetTriggers const &triggers = widgRunScreen(psWScreen);		// always run the screen, so overlays can process input
-
-			if (InGameOpUp || intHelpOverlayIsUp())		// ingame options menu up, run it!
-			{
-				unsigned widgval = triggers.empty() ? 0 : triggers.front().widget->id; // Just use first click here, since the next click could be on another menu.
-
-				intProcessInGameOptions(widgval);
-				if (widgval == INTINGAMEOP_QUIT)
-				{
-					if (gamePaused())
-					{
-						kf_TogglePauseMode();
-					}
-					intRetVal = INT_QUIT;
-				}
-			}
-		}
-		else if (runLoadSave(true) && strlen(sRequestResult))
-		{
-			debug(LOG_NEVER, "Returned %s", sRequestResult);
-			if (bRequestLoad)
-			{
-				loopMissionState = LMS_LOADGAME;
-				sstrcpy(saveGameName, sRequestResult);
-			}
-			else
-			{
-				if (saveInMissionRes())
-				{
-					// NOTE: this mission-results save path is currently unreachable (FUTURE TODO: remove)
-					// GTYPE_SAVE_START is deprecated, so use MIDMISSION
-					saveGameFromMenu(sRequestResult);
-				}
-				else if (bMultiPlayer || saveMidMission())
-				{
-					saveGameFromMenu(sRequestResult); //mid mission from [esc] menu
-				}
-				else
-				{
-					ASSERT(false, "Attempt to save game with incorrect load/save mode");
-				}
-			}
-		}
+		widgRunScreen(psWScreen);		// always run the screen, so overlays can process input
 	}
 
 	/* Check for quit */
@@ -365,6 +305,11 @@ static GAMECODE renderLoop()
 		else
 		{
 			gamepadProcessPausedBindings();
+			// The HUD's intelligence screen pauses as the Classic one, but shows the paused world behind it
+			if (hudIntelScreenIsOpen() && !gameStateRestoreFailed())
+			{
+				displayWorld();
+			}
 		}
 	}
 
@@ -747,6 +692,7 @@ GAMECODE gameLoop()
 		// Saves and snapshots requested while the messages for the next tick were still to arrive (networked games)
 		runPendingGameStateCaptures();
 		gamestate::harness::afterMessages();  // (the harness save point)
+		hudGeometryDumpAfterMessages();
 		// (Both do nothing unless started)
 		gamestate::replaySeekAtCapturePoint();
 		gamestate::snapshotRingAtCapturePoint();

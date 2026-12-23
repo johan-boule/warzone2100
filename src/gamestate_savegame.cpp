@@ -59,9 +59,11 @@
 #include "multistat.h"      // loadMultiStats, setMultiStats, getMultiStats
 #include "multiint.h"       // sPlayer, getAIData, readAIs
 #include "modding.h"        // getLoadedMods, setOverrideMods, clearOverrideMods
+#include "modinfo.h"        // loadModInfoFromRealPath
 #include "init.h"           // rebuildSearchPath, buildMapList, searchPathMode
 #include "levels.h"         // levShutDown, levInitialise, levFindDataSet, makeLevLoadDataLoadingTask
 #include "gamedef.h"        // GAME_TYPE, GTYPE_SAVE_START
+#include "hud/intel/intelmodel.h"
 #include "lib/gamelib/gtime.h"      // gameTime, setGameTime
 #include "lib/ivis_opengl/piepalette.h" // pal_Init
 #include "lib/framework/file.h"     // saveFile, loadFileToBufferVector
@@ -344,6 +346,7 @@ nlohmann::ordered_json writeSetupHeader(SaveType saveType)
 	jopt["playerLeaveMode"] = static_cast<uint8_t>(game.playerLeaveMode);
 	jopt["playerReconnectWaitSeconds"] = game.playerReconnectWaitSeconds;
 	jopt["pathfindingBackend"] = game.pathfindingBackend;
+	jopt["unitLimitSetting"] = game.unitLimitSetting;
 	if (movementBenchGame())
 	{
 		nlohmann::ordered_json jbench = nlohmann::ordered_json::object();
@@ -511,6 +514,7 @@ SetupHeaderInfo readSetupHeader(const nlohmann::ordered_json &j)
 	game.playerReconnectWaitSeconds = clampPlayerReconnectWaitSeconds(jopt.at("playerReconnectWaitSeconds").get<uint32_t>());
 	// default to the legacy A* planner for snapshots written before this setting existed
 	game.pathfindingBackend = jopt.value("pathfindingBackend", static_cast<uint32_t>(0));
+	game.unitLimitSetting = clampUnitLimitSetting(jopt.value("unitLimitSetting", static_cast<uint32_t>(UNIT_LIMIT_DEFAULT)));
 	// A movement bench scenario stays one when loaded, since its scripts run their top level again and keep
 	// calling the bench script functions. Absent for any other game.
 	const auto jbench = jopt.find("movementBench");
@@ -599,6 +603,7 @@ bool runSavegameHeaderSelfTest()
 	game.inactivityMinutes = 10;
 	game.playerLeaveMode = PLAYER_LEAVE_MODE::SPLIT_WITH_TEAM;
 	game.playerReconnectWaitSeconds = 30;
+	game.unitLimitSetting = 275;
 	ingame.flags = 0x15;
 	ingame.structureLimits.clear();
 	ingame.structureLimits.push_back(MULTISTRUCTLIMITS{ 4u, 10u });
@@ -673,6 +678,7 @@ bool runSavegameHeaderSelfTest()
 	game.gameTimeLimitMinutes = 0;
 	game.inactivityMinutes = 0;
 	game.playerReconnectWaitSeconds = 0;
+	game.unitLimitSetting = UNIT_LIMIT_DEFAULT;
 	ingame.flags = 0;
 	ingame.structureLimits.clear();
 	sstrcpy(NetPlay.players[0].name, "wrong");
@@ -724,6 +730,7 @@ bool runSavegameHeaderSelfTest()
 	check(game.gameTimeLimitMinutes == 45u, "gameTimeLimitMinutes not restored");
 	check(game.inactivityMinutes == 10u, "inactivityMinutes not restored");
 	check(game.playerReconnectWaitSeconds == 30u, "playerReconnectWaitSeconds not restored");
+	check(game.unitLimitSetting == 275u, "unitLimitSetting not restored");
 
 	// Assert: flags + structure limits restored.
 	check(ingame.flags == 0x15, "flags not restored");
@@ -883,6 +890,9 @@ static nlohmann::ordered_json writeLocalState()
 	j["effects"] = serializeActiveEffects();
 
 	j["interface"] = writeLocalInterface();
+
+	// The intelligence screen's log: when each research report and briefing arrived (per-client, display-only)
+	j["intelligence"] = hudIntelSaveLog();
 	return j;
 }
 
@@ -919,6 +929,12 @@ static void readLocalState(const nlohmann::ordered_json &j)
 			restoreLoadedGuideTopics(guide.at("loaded").get<std::vector<std::string>>());
 		}
 		setGameGuideDisableTopicPopups(guide.value("disableTopicPopups", false));
+	}
+
+	// Absent in older saves: the intelligence screen's history starts at the load
+	if (j.contains("intelligence"))
+	{
+		hudIntelRestoreLog(j.at("intelligence"));
 	}
 
 	// The interface is applied later, once the scripts are loaded and the interface is up
@@ -1055,7 +1071,7 @@ std::vector<uint8_t> serializeSavegameContainer(SaveType saveType)
 	// disk-only local view/meta state (camera, radar zoom, cheated), and the disk-only pending resume
 	// input (the in-flight game-queue backlog).
 	doc["setup"] = writeSetupHeader(saveType);
-	doc["gameState"] = gameStateToJson();
+	doc["gameState"] = gameStateToJson(ScriptScope::AllInstances, /*forSavegame=*/true);
 	doc["localState"] = writeLocalState();
 	doc["pendingResume"] = writePendingResume();
 
@@ -1181,6 +1197,28 @@ nlohmann::ordered_json buildMetadataSidecar(const SavegameMetadata &meta)
 		jmods.push_back(std::move(jm));
 	}
 	j["mods"] = std::move(jmods);
+	if (!meta.previewImage.empty())
+	{
+		j["previewImage"] = meta.previewImage;
+	}
+	if (!meta.campaignMods.empty())
+	{
+		nlohmann::ordered_json jcampaignMods = nlohmann::ordered_json::array();
+		for (const SavegameCampaignMod &m : meta.campaignMods)
+		{
+			nlohmann::ordered_json jm = nlohmann::ordered_json::object();
+			jm["file"] = m.file;
+			jm["name"] = m.name;
+			if (!m.version.empty())
+			{
+				jm["version"] = m.version;
+			}
+			jm["author"] = m.author;
+			jm["type"] = m.alternateCampaign ? "alternateCampaign" : "campaignBalanceMod";
+			jcampaignMods.push_back(std::move(jm));
+		}
+		j["campaignMods"] = std::move(jcampaignMods);
+	}
 	return j;
 }
 
@@ -1211,6 +1249,32 @@ SavegameMetadata parseMetadataSidecar(const nlohmann::ordered_json &j)
 			meta.mods.push_back(SavegameMod{ jm.value("name", std::string()), jm.value("hash", std::string()) });
 		}
 	}
+	// A plain file name in the folder, never a path out of it
+	const std::string previewImage = j.value("previewImage", std::string());
+	if (!previewImage.empty() && previewImage[0] != '.' && previewImage.find_first_of("/\\:") == std::string::npos)
+	{
+		meta.previewImage = previewImage;
+	}
+	if (j.contains("campaignMods") && j.at("campaignMods").is_array())
+	{
+		for (const nlohmann::ordered_json &jm : j.at("campaignMods"))
+		{
+			if (!jm.is_object() || !jm.contains("file") || !jm.at("file").is_string() || !jm.contains("name") || !jm.at("name").is_string())
+			{
+				continue;
+			}
+			SavegameCampaignMod m;
+			m.file = jm.at("file").get<std::string>();
+			m.name = jm.at("name").get<std::string>();
+			const auto text = [&jm](const char *key) {
+				return (jm.contains(key) && jm.at(key).is_string()) ? jm.at(key).get<std::string>() : std::string();
+			};
+			m.version = text("version");
+			m.author = text("author");
+			m.alternateCampaign = text("type") == "alternateCampaign";
+			meta.campaignMods.push_back(std::move(m));
+		}
+	}
 	return meta;
 }
 
@@ -1235,6 +1299,56 @@ bool writeSavegameFolder(const std::string &folderPath, SaveType saveType, const
 		return false;
 	}
 
+	const std::string infoStr = buildMetadataSidecar(meta).dump(4);
+	const std::string infoPath = folderPath + "/" + kSidecarFileName;
+	if (!saveFile(infoPath.c_str(), infoStr.c_str(), static_cast<UDWORD>(infoStr.size())))
+	{
+		debug(LOG_ERROR, "Failed to write savegame metadata %s", infoPath.c_str());
+		return false;
+	}
+	return true;
+}
+
+bool readSavegameMetadata(const std::string &folderPath, SavegameMetadata &outMeta)
+{
+	const std::string infoPath = folderPath + "/" + kSidecarFileName;
+	if (!PHYSFS_exists(infoPath.c_str()))
+	{
+		return false;
+	}
+	std::vector<char> infoBuf;
+	if (!loadFileToBufferVector(infoPath.c_str(), infoBuf, false, false))
+	{
+		debug(LOG_SAVEGAME, "Failed to read savegame metadata %s", infoPath.c_str());
+		return false;
+	}
+	try
+	{
+		outMeta = parseMetadataSidecar(nlohmann::ordered_json::parse(infoBuf.begin(), infoBuf.end()));
+	}
+	catch (const std::exception &e)
+	{
+		debug(LOG_SAVEGAME, "Failed to parse savegame metadata %s: %s", infoPath.c_str(), e.what());
+		return false;
+	}
+	return true;
+}
+
+bool writeSavegamePreviewImage(const std::string &folderPath, const std::string &fileName, const std::vector<unsigned char> &encoded)
+{
+	SavegameMetadata meta;
+	if (encoded.empty() || !readSavegameMetadata(folderPath, meta))
+	{
+		debug(LOG_ERROR, "No savegame metadata to add the preview image to in %s", folderPath.c_str());
+		return false;
+	}
+	const std::string imagePath = folderPath + "/" + fileName;
+	if (!saveFile(imagePath.c_str(), reinterpret_cast<const char *>(encoded.data()), static_cast<UDWORD>(encoded.size())))
+	{
+		debug(LOG_ERROR, "Failed to write savegame preview image %s", imagePath.c_str());
+		return false;
+	}
+	meta.previewImage = fileName;
 	const std::string infoStr = buildMetadataSidecar(meta).dump(4);
 	const std::string infoPath = folderPath + "/" + kSidecarFileName;
 	if (!saveFile(infoPath.c_str(), infoStr.c_str(), static_cast<UDWORD>(infoStr.size())))
@@ -1416,7 +1530,7 @@ bool runSavegameContainerSelfTest()
 	// Stage 2: applying the embedded GameState restores the determinism clock.
 	try
 	{
-		gameStateFromJson(gsDoc);
+		gameStateFromJson(gsDoc, RestoreKind::ColdLoad);
 	}
 	catch (const std::exception &e)
 	{
@@ -1464,6 +1578,37 @@ bool runSavegameContainerSelfTest()
 
 // MARK: - Save side
 
+/// The mod-info.json details of the loaded mods that have one (`mods`: the loaded mods with their hashes)
+static std::vector<SavegameCampaignMod> collectCampaignMods(const std::vector<SavegameMod> &mods)
+{
+	static std::map<std::string, std::optional<SavegameCampaignMod>> read;
+	std::vector<SavegameCampaignMod> result;
+	for (const WzMods::LoadedMod &loaded : getLoadedMods())
+	{
+		auto mod = std::find_if(mods.begin(), mods.end(), [&loaded](const SavegameMod &m) { return m.name == loaded.name; });
+		if (mod == mods.end() || std::any_of(result.begin(), result.end(), [&loaded](const SavegameCampaignMod &m) { return m.file == loaded.name; }))
+		{
+			continue;
+		}
+		const std::string key = loaded.fullRealPath + "\n" + mod->hash;
+		auto it = read.find(key);
+		if (it == read.end())
+		{
+			std::optional<SavegameCampaignMod> info;
+			if (const nonstd::optional<WZModInfo> modInfo = loadModInfoFromRealPath(loaded.fullRealPath))
+			{
+				info = SavegameCampaignMod{ loaded.name, modInfo->name, modInfo->version.value_or(std::string()), modInfo->author, modInfo->type == WzModType::AlternateCampaign };
+			}
+			it = read.emplace(key, std::move(info)).first;
+		}
+		if (it->second.has_value())
+		{
+			result.push_back(it->second.value());
+		}
+	}
+	return result;
+}
+
 // Build the metadata sidecar contents from the current live game state.
 static SavegameMetadata buildLiveSavegameMetadata(const std::string &saveName, SaveType saveType)
 {
@@ -1483,6 +1628,7 @@ static SavegameMetadata buildLiveSavegameMetadata(const std::string &saveName, S
 	meta.playerCount = NetPlay.playercount;
 	meta.saveType = saveType;
 	meta.mods = collectLoadedMods();
+	meta.campaignMods = collectCampaignMods(meta.mods);
 	meta.buildTag = version_getVersionString();
 	// Numeric [major, minor, patch] of the latest release tag, for version comparison (matches the legacy
 	// save-info.json). Zeroed if no tag is extractable.
@@ -1764,7 +1910,7 @@ bool coldLoadRestoreWorld()
 		// Defer the messages section: the level's message VIEWDATA is loaded from later-index data files
 		// that have not been processed yet here. applyDeferredColdLoadMessages() replays it in
 		// levFinalizeLevelLoad once level data has finished loading (matching the legacy loadSaveMessage).
-		gamestate::gameStateFromJson(*g_coldLoadGameStateDoc, gamestate::ScriptScope::AllInstances, /*deferMessages=*/true);
+		gamestate::gameStateFromJson(*g_coldLoadGameStateDoc, gamestate::RestoreKind::ColdLoad, gamestate::ScriptScope::AllInstances, /*deferMessages=*/true);
 	}
 	catch (const std::exception &e)
 	{
@@ -1847,10 +1993,27 @@ static void restoreLocalPlayerMultiStats()
 	{
 		return;
 	}
-	PLAYERSTATS stats = getMultiStats(selectedPlayer); // preserve an already-loaded identity, if any
+	const PLAYERSTATS restored = getMultiStats(selectedPlayer); // the scores section of the save, and any identity already loaded
+	PLAYERSTATS stats = restored;
 	loadMultiStats(sPlayer, &stats);
-	setMultiStats(selectedPlayer, stats, false);
-	setMultiStats(selectedPlayer, stats, true);
+	// loadMultiStats() also zeroes the in-match ("recent") counts, as for a new match. Keep the counts the save
+	// restored, as every other player's slot does.
+	stats.recentKills = restored.recentKills;
+	stats.recentDroidsKilled = restored.recentDroidsKilled;
+	stats.recentDroidsLost = restored.recentDroidsLost;
+	stats.recentDroidsBuilt = restored.recentDroidsBuilt;
+	stats.recentStructuresKilled = restored.recentStructuresKilled;
+	stats.recentStructuresLost = restored.recentStructuresLost;
+	stats.recentStructuresBuilt = restored.recentStructuresBuilt;
+	stats.recentScore = restored.recentScore;
+	stats.recentResearchComplete = restored.recentResearchComplete;
+	stats.recentPowerLost = restored.recentPowerLost;
+	stats.recentDroidPowerLost = restored.recentDroidPowerLost;
+	stats.recentStructurePowerLost = restored.recentStructurePowerLost;
+	stats.recentPowerWon = restored.recentPowerWon;
+	stats.recentResearchPotential = restored.recentResearchPotential;
+	stats.recentResearchPerformance = restored.recentResearchPerformance;
+	setMultiStats(selectedPlayer, stats);
 }
 
 LoadingTask<> coldLoadGameInit(ResourceLoadingController &controller, const std::string &folderPath)

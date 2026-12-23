@@ -33,6 +33,8 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <chrono>
+#include <string>
+#include <vector>
 
 #define FOREACH_QUICKCHATMSG(MSG) \
 	/* LOBBY ONLY */ \
@@ -183,7 +185,13 @@ namespace INTERNAL_ADMIN_ACTION_NOTICE {
 		Team,
 		Position,
 		Color,
-		Faction
+		Faction,
+		Scavengers, ///< (the target is the new value, as for the other match options)
+		Alliances,
+		Power,
+		Bases,
+		Kicked,
+		Banned
 	};
 	WzQuickChatMessageData constructMessageData(Context ctx, uint32_t responsiblePlayerIdx, uint32_t targetPlayerIdx);
 } // namespace INTERNAL_ADMIN_ACTION_NOTICE
@@ -235,7 +243,15 @@ namespace INTERNAL_LOCALIZED_HOST_NOTICE {
 		HostStartingGame,
 		MinPlayersToStart,
 		LimitsReset,
-		LobbySlashCommandsEnabled
+		LobbySlashCommandsEnabled,
+		AdminRequestRefused ///< (additional data: a LobbyAdminRefusal)
+	};
+	/// Why the host refused an admin's request
+	enum class LobbyAdminRefusal : uint32_t
+	{
+		NotPossible = 0,
+		Locked,
+		TooManyRequests
 	};
 	WzQuickChatMessageData constructMessageData(Context ctx, uint32_t additionalData = 0, optional<uint32_t> targetPlayerIdx = nullopt);
 } // namespace INTERNAL_LOCALIZED_HOST_NOTICE
@@ -289,6 +305,20 @@ namespace INTERNAL_LOBBY_COMMAND_RESPONSE {
 void sendHostNotice(WzQuickChatDataContexts::INTERNAL_LOCALIZED_HOST_NOTICE::Context ctx, uint32_t additionalData = 0, optional<uint32_t> targetPlayerIdx = nullopt);
 void sendHostNoticeToPlayer(uint32_t receiver, WzQuickChatDataContexts::INTERNAL_LOCALIZED_HOST_NOTICE::Context ctx, uint32_t additionalData = 0, optional<uint32_t> targetPlayerIdx = nullopt);
 void sendLobbyCommandResponse(optional<uint32_t> receiver, WzQuickChatDataContexts::INTERNAL_LOBBY_COMMAND_RESPONSE::Context ctx, WzQuickChatDataContexts::INTERNAL_LOBBY_COMMAND_RESPONSE::Command cmd = WzQuickChatDataContexts::INTERNAL_LOBBY_COMMAND_RESPONSE::Command::None, uint32_t additionalData = 0);
+
+struct WzQuickChatSectionInfo
+{
+	std::string title;
+	std::vector<WzQuickChatMessage> messages;
+};
+// The in-game messages of a mode (Global, Team or EndGame), by section, as the quick chat panel shows them
+std::vector<WzQuickChatSectionInfo> quickChatInGameSections(WzQuickChatMode mode);
+// The lobby's messages, by section, as the lobby's quick chat panel shows them
+std::vector<WzQuickChatSectionInfo> quickChatLobbySections();
+// The local player's teammates and allies, humans and AIs (the Team mode's recipients)
+std::vector<uint32_t> quickChatTeammates();
+// The Team mode's recipients until the player chooses: human teammates in a networked game, AI teammates in a skirmish
+WzQuickChatTargeting quickChatDefaultTeamTargeting();
 
 std::shared_ptr<W_FORM> createQuickChatForm(WzQuickChatContext context, const std::function<void ()>& onQuickChatSent, optional<WzQuickChatMode> startingPanel = nullopt);
 

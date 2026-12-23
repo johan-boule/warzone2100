@@ -210,8 +210,40 @@ gfx_api::pipeline_state_object * null_context::build_pipeline(gfx_api::pipeline_
 	return new null_pipeline_state_object(createInfo.state_desc, createInfo.attribute_descriptions);
 }
 
+struct null_compute_pipeline_state_object final : public gfx_api::compute_pipeline_state_object
+{
+	void bind_sampled_textures(const std::vector<gfx_api::texture_input>&, const std::vector<gfx_api::abstract_texture*>&) override {}
+	void bind_storage_images(const std::vector<gfx_api::storage_image_input>&, const std::vector<gfx_api::abstract_texture*>&) override {}
+	void bind_storage_buffers(const std::vector<gfx_api::storage_buffer_input>&, const std::vector<gfx_api::buffer*>&) override {}
+};
+
+gfx_api::pipeline_state_object* null_context::build_compute_pipeline(gfx_api::pipeline_state_object*, const gfx_api::compute_pipeline_create_info&)
+{
+	auto* pso = new null_compute_pipeline_state_object();
+	pso->broken = false;
+	return pso;
+}
+
+void null_context::bind_compute_pipeline(gfx_api::pipeline_state_object*)
+{
+}
+
+void null_context::dispatch_compute(uint32_t, uint32_t, uint32_t)
+{
+}
+
+gfx_api::texture* null_context::create_storage_texture(size_t width, size_t height, gfx_api::pixel_format format, const std::string&)
+{
+	auto* new_texture = new null_texture();
+	new_texture->internal_format = format;
+	new_texture->tex_width = width;
+	new_texture->tex_height = height;
+	return new_texture;
+}
+
 void null_context::bind_pipeline(gfx_api::pipeline_state_object* pso, bool notextures)
 {
+	ASSERT(!isComputePassActive(), "graphics pipeline bind inside a compute pass");
 	null_pipeline_state_object* new_program = static_cast<null_pipeline_state_object*>(pso);
 	if (current_program != new_program)
 	{
@@ -274,12 +306,20 @@ void null_context::bind_textures(const std::vector<gfx_api::texture_input>& text
 
 void null_context::set_constants(const void* buffer, const size_t& size)
 {
+	if (isComputePassActive())
+	{
+		return;
+	}
 	ASSERT_OR_RETURN(, current_program != nullptr, "current_program == NULL");
 	// no-op
 }
 
 void null_context::set_uniforms(const size_t& first, const std::vector<std::tuple<const void*, size_t>>& uniform_blocks)
 {
+	if (isComputePassActive())
+	{
+		return;
+	}
 	ASSERT_OR_RETURN(, current_program != nullptr, "current_program == NULL");
 	// no-op
 }
@@ -296,27 +336,35 @@ gfx_api::frame_uniform_allocation null_context::upload_frame_uniform_raw(const v
 
 void null_context::set_frame_uniform_at(size_t slot, const gfx_api::frame_uniform_allocation& allocation, std::type_index type)
 {
+	if (isComputePassActive())
+	{
+		return;
+	}
 	ASSERT_OR_RETURN(, current_program != nullptr, "current_program == NULL");
 	// no-op
 }
 
 void null_context::draw(const size_t& offset, const size_t &count, const gfx_api::primitive_type &primitive)
 {
+	ASSERT(!isComputePassActive(), "draw inside a compute pass");
 	// no-op
 }
 
 void null_context::draw_instanced(const std::size_t& offset, const std::size_t &count, const gfx_api::primitive_type &primitive, std::size_t instance_count)
 {
+	ASSERT(!isComputePassActive(), "draw inside a compute pass");
 	// no-op
 }
 
 void null_context::draw_elements(const size_t& offset, const size_t &count, const gfx_api::primitive_type &primitive, const gfx_api::index_type& index)
 {
+	ASSERT(!isComputePassActive(), "draw inside a compute pass");
 	// no-op
 }
 
 void null_context::draw_elements_instanced(const std::size_t& offset, const std::size_t &count, const gfx_api::primitive_type &primitive, const gfx_api::index_type& index, std::size_t instance_count)
 {
+	ASSERT(!isComputePassActive(), "draw inside a compute pass");
 	// no-op
 }
 
@@ -416,6 +464,16 @@ const std::string& null_context::getFormattedRendererInfoString() const
 	return formattedRendererInfoString;
 }
 
+gfx_api::BackendInfoForDisplay null_context::getBackendInfoForDisplay()
+{
+	gfx_api::BackendInfoForDisplay info;
+	info.backend = "Null";
+	info.version = "";
+	info.renderer = "";
+	info.estimatedVRAMinMiB = get_estimated_vram_mb(false);
+	return info;
+}
+
 bool null_context::getScreenshot(std::function<void (std::unique_ptr<iV_Image>)> callback)
 {
 	return false;
@@ -448,17 +506,26 @@ void null_context::warmCompiledRenderGraph(std::vector<gfx_api::RenderPassDesc>&
 
 void null_context::beginPass(const gfx_api::RenderPassDesc& pass, const gfx_api::CompiledPass* /*compiledPass*/)
 {
-	(void)pass;
-	frameHasDrawCommands = true;
+	if (pass.kind == gfx_api::PassKind::Compute)
+	{
+		setComputePassActive(true);
+		_activePassDesc = &pass;
+	}
+	else
+	{
+		setComputePassActive(false);
+		_activePassDesc = nullptr;
+	}
 }
 
 void null_context::endPass(const gfx_api::CompiledPass* /*compiledPass*/)
 {
+	setComputePassActive(false);
+	_activePassDesc = nullptr;
 }
 
 void null_context::beginScreenFrame()
 {
-	frameHasDrawCommands = false;
 	purgeFrameResources();
 	advanceFrameUniformGeneration();
 }
@@ -470,14 +537,11 @@ bool null_context::ensurePipelineSurfaces(const gfx_api::ResolvedSurfaceTable& /
 
 void null_context::finishScreenFrame()
 {
-	if (frameHasDrawCommands)
-	{
-		// Backend is expected to handle throttling / sleeping
-		backend_impl->swapWindow();
-		current_program = nullptr;
-	}
+	// Backend is expected to handle throttling / sleeping, also for a frame that drew nothing
+	// (headless, nothing is drawn: without it, the main loop would never sleep)
+	backend_impl->swapWindow();
+	current_program = nullptr;
 
-	frameHasDrawCommands = false;
 	frameNum = std::max<size_t>(frameNum + 1, 1);
 	purgeFrameResources();
 }
@@ -533,7 +597,12 @@ gfx_api::context::swap_interval_mode null_context::getSwapInterval() const
 
 bool null_context::textureFormatIsSupported(gfx_api::pixel_format_target target, gfx_api::pixel_format format, gfx_api::pixel_format_usage::flags usage)
 {
-	// no matter what the input is, return true (since this null backend doesn't care and no-ops whatever it gets)
+	// Report the compressed formats as unsupported, so the texture loaders don't transcode every texture on the CPU for a backend that discards it.
+	if ((format >= gfx_api::pixel_format::FORMAT_RGB_BC1_UNORM && format <= gfx_api::pixel_format::FORMAT_ASTC_4x4_UNORM)
+	    || (format >= gfx_api::pixel_format::FORMAT_RGB_BC1_SRGB && format <= gfx_api::pixel_format::FORMAT_ASTC_4x4_SRGB))
+	{
+		return false;
+	}
 	return true;
 }
 

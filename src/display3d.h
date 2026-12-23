@@ -64,6 +64,9 @@ extern bool showUNITCOUNT;
 extern bool showSAMPLES;
 extern bool showORDERS;
 
+/// Shows an enemy's health bar, as holding the order button over it does, until called with null
+void worldSetInspectHeld(const BASE_OBJECT *target);
+
 extern int BlueprintTrackAnimationSpeed;
 
 float getViewDistance();
@@ -82,6 +85,8 @@ void disp3d_setView(iView *newView);
 void disp3d_oldView(); // for save games <= 10
 void disp3d_getView(iView *newView);
 void screenCoordToWorld(const Vector2i, Vector2i&, SDWORD&, SDWORD&);
+/// Picks the ground under the pointer again (each drawn frame picks it once)
+void locateMouseNow();
 void draw3DScene();
 void renderStructure(STRUCTURE *psStructure, const glm::mat4 &viewMatrix, const glm::mat4 &perspectiveViewMatrix);
 void renderFeature(FEATURE *psFeature, const glm::mat4 &viewMatrix, const glm::mat4 &perspectiveViewMatrix);
@@ -108,7 +113,17 @@ extern bool selectAttempt;
 
 extern SDWORD scrollSpeed;
 void assignSensorTarget(BASE_OBJECT *psObj);
-void assignDestTarget();
+/// How the order target marker looks: the targeting reticle locking on for an attack, or brackets closing in on
+/// the object for any other order
+enum class OrderTargetMarker
+{
+	Attack,
+	Work,
+};
+/// Briefly marks an object the selection was ordered onto
+void assignOrderTarget(BASE_OBJECT *psObj, OrderTargetMarker marker);
+/// Shows the destination marker at a screen position
+void assignDestTarget(Vector2i screen);
 UDWORD getWaterTileNum();
 void setUnderwaterTile(UDWORD num);
 UDWORD getRubbleTileNum();
@@ -123,6 +138,9 @@ void display3dScreenSizeDidChange(unsigned int oldWidth, unsigned int oldHeight,
 
 extern SDWORD mouseTileX, mouseTileY;
 extern Vector2i mousePos;
+/// Whether terrain is drawn under the pointer. Without it (ex. the sky), mousePos and mouseTileX/Y keep the last
+/// position that had terrain.
+extern bool mouseOverTerrain;
 
 extern bool showGateways;
 extern bool showPath;

@@ -27,6 +27,10 @@
 #include <memory>
 #include <functional>
 #include <vector>
+#include <string>
+#include <utility>
+
+#include "lib/framework/geometry.h"
 
 // forward-declare
 namespace gfx_api
@@ -257,7 +261,13 @@ bool cancelOrDismissNotificationIfTag(const std::function<bool (const std::strin
 // In-Game Notifications System
 bool notificationsInitialize();
 void notificationsShutDown();
+// Writes the notification preferences (notificationsShutDown() also does)
+void notificationsSavePreferences();
 void runNotifications();
 bool isDraggingInGameNotification();
+
+/// Test only: the notification on screen, if any: its frame ("notification"), then its parts ("notification:text",
+/// "notification:button", "notification:check"), in screen coordinates
+std::vector<std::pair<std::string, WzRect>> notificationsDescribe();
 
 #endif // __INCLUDED_SRC_NOTIFICATIONS_H__

@@ -29,6 +29,7 @@
 #include "lib/framework/wzapp.h"
 
 #include "lib/framework/input.h"
+#include "lib/framework/touch_input.h"
 #include "lib/framework/utf.h"
 #include "lib/ivis_opengl/pieclip.h"
 #include "lib/ivis_opengl/piemode.h"
@@ -61,11 +62,15 @@
 #include "wz2100icon.h"
 #include "cursors_sdl.h"
 #include "sdl_gamepad.h"
+#include "sdl_touch.h"
+#include "sdl_pen.h"
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <locale.h>
 #include <atomic>
 #include <chrono>
+#include <sodium.h>
 
 #if defined(WZ_OS_MAC)
 #include "cocoa_sdl_helpers.h"
@@ -75,6 +80,10 @@
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include <nonstd/optional.hpp>
@@ -186,6 +195,8 @@ static INPUT_STATE actualKeyState[KEY_MAXSCAN];	// the underlying key state (ign
 static Uint16 mouseXPos = 0;
 static Uint16 mouseYPos = 0;
 static Vector2i mouseWheelSpeed;
+static Vector2f mouseWheelSpeedPrecise(0.f, 0.f);
+static bool mouseWheelPrecise = false;
 static bool mouseInWindow = true;
 static bool windowHasFocus = true;
 
@@ -237,45 +248,14 @@ void* GetTextEventsOwner = nullptr;
 /* On-screen keyboard support */
 static uint32_t physicalKeyPressCount = 0;
 static bool lastPointerInputWasTouch = false;
+static bool lastPointerInputWasPen = false;
+static bool penEraserTouched = false;
+static bool mouseTookOverPointer = false;	// since the last frame
 static bool systemScreenKeyboardSuppressed = false;
 
 #if SDL_VERSION_ATLEAST(3, 4, 12)
 # define WZ_SDL_STEAM_SCREEN_KEYBOARD_HINT_SUPPORTED
 #endif
-
-/* Touch / finger handling */
-
-// Struct to store cached state of each active finger
-struct TrackedFinger
-{
-	SDL_FingerID id;
-	float currentX;
-	float currentY;
-	float previousX;
-	float previousY;
-};
-std::vector<TrackedFinger> touchPoints;
-
-/* Multi-finger gesture handling */
-
-#if SDL_VERSION_ATLEAST(3, 3, 4)
-# define WZ_SDL_PINCH_EVENTS_SUPPORTED
-#endif
-
-enum class PinchActiveState
-{
-	Inactive,
-	Active_SDLPinchEvent,
-	Active_SDLFingerEvents
-};
-
-// Pinch gesture input status
-static optional<float> pinchScaleCumulative = nullopt;
-static PinchActiveState pinchActive = PinchActiveState::Inactive;
-
-// Pan gesture input status
-static optional<PanGestureDeltaScreenPts> panScreenPointsCumulative = nullopt;
-static bool panActive = false;
 
 static optional<int> wzQuitExitCode;
 
@@ -334,6 +314,304 @@ bool wzSetClipboardText(const char *src)
 		return false;
 	}
 	return true;
+}
+
+// MARK: - File dialogs and dropped files
+
+/// What a dialog needs until its callback runs: SDL keeps pointers to the filters
+struct WzFileDialogRequest
+{
+	std::vector<std::string> names;
+	std::vector<std::string> patterns;
+	std::vector<SDL_DialogFileFilter> filters;
+	std::function<void (nonstd::optional<std::string> path)> onDone;
+
+	void setFilters(const std::vector<WzFileDialogFilter> &list)
+	{
+		names.reserve(list.size());
+		patterns.reserve(list.size());
+		for (const auto &f : list)
+		{
+			names.push_back(f.name);
+			patterns.push_back(f.extensions);
+		}
+		for (size_t i = 0; i < list.size(); ++i)
+		{
+			filters.push_back(SDL_DialogFileFilter{names[i].c_str(), patterns[i].c_str()});
+		}
+	}
+};
+
+#if defined(__EMSCRIPTEN__)
+EM_JS_DEPS(wz2100filedialogs, "$UTF8ToString,$stringToNewUTF8");
+
+/// The web build's file input: the chosen file is copied into this folder in memory, under its own name
+static const char *const WZ_PICKED_FILE_DIR = "/tmp/wz-picked";
+static std::function<void (nonstd::optional<std::string> path)> pendingFilePick;
+
+/// Hands a file the browser's input finished copying to the callback waiting for it (each frame, while one waits)
+static void wzCheckFilePicked()
+{
+	if (!pendingFilePick)
+	{
+		return;
+	}
+	int picked = MAIN_THREAD_EM_ASM_INT({
+		const state = Module.wzFilePicked || 0;
+		Module.wzFilePicked = 0;
+		return state;
+	});
+	if (picked == 0)
+	{
+		return;
+	}
+	nonstd::optional<std::string> path;
+	if (picked == 1)
+	{
+		char *copied = reinterpret_cast<char *>(MAIN_THREAD_EM_ASM_PTR({
+			return stringToNewUTF8(Module.wzFilePickedPath || '');
+		}));
+		if (copied)
+		{
+			path = std::string(copied);
+			free(copied);
+		}
+	}
+	auto onDone = std::move(pendingFilePick);
+	pendingFilePick = nullptr;
+	onDone(path);
+}
+
+/// SDL's copies of the files dropped on the canvas, each in a numbered folder of its own
+static const char *const WZ_DROPPED_FILE_DIR = "/tmp/filedrop";
+
+/// Overwrites a file in the in-memory file system with zeros, then removes it
+static void wipeMemoryFile(const std::string &path)
+{
+	struct stat info;
+	if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+	{
+		return;
+	}
+	// (not O_TRUNC, which lets go of the file's bytes without overwriting them)
+	const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+	if (fd >= 0)
+	{
+		const std::vector<char> zeros(64 * 1024, 0);
+		off_t left = info.st_size;
+		while (left > 0)
+		{
+			const size_t chunk = static_cast<size_t>(std::min<off_t>(left, static_cast<off_t>(zeros.size())));
+			const ssize_t written = write(fd, zeros.data(), chunk);
+			if (written <= 0)
+			{
+				break;
+			}
+			left -= written;
+		}
+		close(fd);
+	}
+	unlink(path.c_str());
+}
+
+/// Wipes every file left in the folder of picked files
+static void wipePickedFiles()
+{
+	std::vector<std::string> files;
+	DIR *dir = opendir(WZ_PICKED_FILE_DIR);
+	if (!dir)
+	{
+		return;
+	}
+	while (struct dirent *entry = readdir(dir))
+	{
+		const std::string name = entry->d_name;
+		if (name != "." && name != "..")
+		{
+			files.push_back(std::string(WZ_PICKED_FILE_DIR) + "/" + name);
+		}
+	}
+	closedir(dir);
+	for (const auto &file : files)
+	{
+		wipeMemoryFile(file);
+	}
+}
+
+/// Whether `path` is in `dir` or one of its folders
+static bool isMemoryFileIn(const std::string &path, const char *dir)
+{
+	const std::string prefix = std::string(dir) + "/";
+	return path.compare(0, prefix.size(), prefix) == 0 && (path + "/").find("/../") == std::string::npos;
+}
+#endif
+
+void wzShowOpenFileDialog(const std::vector<WzFileDialogFilter> &filters, const std::function<void (nonstd::optional<std::string> path)> &onDone)
+{
+#if defined(__EMSCRIPTEN__)
+	std::string accept;
+	for (const auto &f : filters)
+	{
+		if (f.extensions == "*")
+		{
+			continue;
+		}
+		for (const auto &ext : WzString::fromUtf8(f.extensions).split(";"))
+		{
+			accept += (accept.empty() ? "." : ",.") + ext.toUtf8();
+		}
+	}
+	wipePickedFiles();
+	pendingFilePick = onDone;
+	// (1 when the file is copied, 2 when it couldn't be read)
+	MAIN_THREAD_EM_ASM({
+		const input = document.createElement('input');
+		input.type = 'file';
+		input.accept = UTF8ToString($0);
+		input.onchange = () => {
+			const file = input.files && input.files[0];
+			if (!file) { return; }
+			file.arrayBuffer().then((buffer) => {
+				const dir = UTF8ToString($1);
+				try { FS.mkdir(dir); } catch (e) {}
+				const path = dir + '/' + (file.name.split('/').join('_') || 'file');
+				const bytes = new Uint8Array(buffer);
+				try {
+					FS.writeFile(path, bytes);
+				} finally {
+					bytes.fill(0);
+				}
+				Module.wzFilePickedPath = path;
+				Module.wzFilePicked = 1;
+			}).catch(() => { Module.wzFilePicked = 2; });
+		};
+		input.click();
+	}, accept.c_str(), WZ_PICKED_FILE_DIR);
+#else
+	auto request = new WzFileDialogRequest();
+	request->setFilters(filters);
+	request->onDone = onDone;
+	SDL_ShowOpenFileDialog([](void *userdata, const char * const *filelist, int) {
+		std::unique_ptr<WzFileDialogRequest> request(static_cast<WzFileDialogRequest *>(userdata));
+		nonstd::optional<std::string> path;
+		if (filelist == nullptr)
+		{
+			debug(LOG_ERROR, "The file dialog failed: %s", SDL_GetError());
+		}
+		else if (filelist[0] != nullptr)
+		{
+			path = std::string(filelist[0]);
+		}
+		auto onDone = std::move(request->onDone);
+		wzAsyncExecOnMainThread([onDone, path]() { onDone(path); });
+	}, request, WZwindow, request->filters.data(), static_cast<int>(request->filters.size()), nullptr, false);
+#endif
+}
+
+void wzSaveFileAs(const std::string &fileName, const std::vector<WzFileDialogFilter> &filters, const std::vector<char> &data, const std::function<void (bool saved)> &onDone)
+{
+#if defined(__EMSCRIPTEN__)
+	MAIN_THREAD_EM_ASM({
+		const bytes = HEAPU8.slice($0, $0 + $1);
+		const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+		bytes.fill(0);
+		const a = document.createElement('a');
+		a.href = url;
+		a.download = UTF8ToString($2);
+		a.click();
+		setTimeout(() => URL.revokeObjectURL(url), 10000);
+	}, data.data(), data.size(), fileName.c_str());
+	onDone(true);
+#else
+	auto request = new WzFileDialogRequest();
+	request->setFilters(filters);
+	// (wiped once the dialog's callback is done with it, whether it saves, is cancelled or fails)
+	std::shared_ptr<std::vector<char>> contents(new std::vector<char>(data), [](std::vector<char> *bytes) {
+		sodium_memzero(bytes->data(), bytes->size());
+		delete bytes;
+	});
+	request->onDone = [contents, onDone](nonstd::optional<std::string> path) {
+		bool saved = false;
+		if (path.has_value())
+		{
+			saved = SDL_SaveFile(path.value().c_str(), contents->data(), contents->size());
+			if (!saved)
+			{
+				debug(LOG_ERROR, "Couldn't save %s: %s", path.value().c_str(), SDL_GetError());
+			}
+		}
+		onDone(saved);
+	};
+	SDL_ShowSaveFileDialog([](void *userdata, const char * const *filelist, int) {
+		std::unique_ptr<WzFileDialogRequest> request(static_cast<WzFileDialogRequest *>(userdata));
+		nonstd::optional<std::string> path;
+		if (filelist == nullptr)
+		{
+			debug(LOG_ERROR, "The file dialog failed: %s", SDL_GetError());
+		}
+		else if (filelist[0] != nullptr)
+		{
+			path = std::string(filelist[0]);
+		}
+		auto onDone = std::move(request->onDone);
+		wzAsyncExecOnMainThread([onDone, path]() { onDone(path); });
+	}, request, WZwindow, request->filters.data(), static_cast<int>(request->filters.size()), fileName.c_str());
+#endif
+}
+
+static std::function<void (const std::string &path)> fileDropHandler;
+
+void wzSetFileDropHandler(const std::function<void (const std::string &path)> &handler)
+{
+	fileDropHandler = handler;
+}
+
+bool wzReadSystemFile(const std::string &path, size_t maxSize, std::vector<char> &data, int64_t *modified)
+{
+	SDL_PathInfo info;
+	if (!SDL_GetPathInfo(path.c_str(), &info) || info.type != SDL_PATHTYPE_FILE || info.size > maxSize)
+	{
+		return false;
+	}
+	if (modified)
+	{
+		*modified = static_cast<int64_t>(info.modify_time / SDL_NS_PER_SECOND);
+	}
+	size_t size = 0;
+	void *bytes = SDL_LoadFile(path.c_str(), &size);
+	if (bytes == nullptr)
+	{
+		return false;
+	}
+	const bool fits = size <= maxSize;
+	if (fits)
+	{
+		data.assign(static_cast<char *>(bytes), static_cast<char *>(bytes) + size);
+	}
+	sodium_memzero(bytes, size);
+	SDL_free(bytes);
+	return fits;
+}
+
+void wzReleasePickedFile(const std::string &path)
+{
+#if defined(__EMSCRIPTEN__)
+	if (isMemoryFileIn(path, WZ_PICKED_FILE_DIR))
+	{
+		wipeMemoryFile(path);
+	}
+	else if (isMemoryFileIn(path, WZ_DROPPED_FILE_DIR))
+	{
+		wipeMemoryFile(path);
+		const std::string folder = path.substr(0, path.find_last_of('/'));
+		if (folder != WZ_DROPPED_FILE_DIR)
+		{
+			rmdir(folder.c_str());   // (only once it's empty)
+		}
+	}
+#else
+	(void)path;
+#endif
 }
 
 void StartTextInput(void* pTextInputRequester, const WzTextInputRect& textInputRect)
@@ -714,6 +992,16 @@ uint64_t wzGetTicksNS()
 	return static_cast<uint64_t>(SDL_GetTicksNS());
 }
 
+// A dialog over a hidden window could be hidden with it
+static SDL_Window *dialogParentWindow()
+{
+	if (WZwindow == nullptr || (SDL_GetWindowFlags(WZwindow) & SDL_WINDOW_HIDDEN) != 0)
+	{
+		return nullptr;
+	}
+	return WZwindow;
+}
+
 void wzDisplayDialog(DialogType type, const char *title, const char *message)
 {
 	if (!WZbackend.has_value())
@@ -745,7 +1033,7 @@ void wzDisplayDialog(DialogType type, const char *title, const char *message)
 			sdl_messagebox_flags = SDL_MESSAGEBOX_INFORMATION;
 			break;
 	}
-	SDL_ShowSimpleMessageBox(sdl_messagebox_flags, title, message, WZwindow);
+	SDL_ShowSimpleMessageBox(sdl_messagebox_flags, title, message, dialogParentWindow());
 }
 
 // Displays a message box with specified button(s)
@@ -806,7 +1094,7 @@ size_t wzDisplayDialogAdvanced(DialogType type, const char *title, const char *m
 
 	const SDL_MessageBoxData messageboxdata = {
 		sdl_messagebox_flags, /* .flags */
-		WZwindow, /* .window */
+		dialogParentWindow(), /* .window */
 		title, /* .title */
 		message, /* .message */
 		static_cast<int>(buttons.size()), /* .numbuttons */
@@ -1409,6 +1697,58 @@ bool inputLastPointerInputWasTouch()
 	return lastPointerInputWasTouch;
 }
 
+static void noteMousePointerInput()
+{
+	mouseTookOverPointer = mouseTookOverPointer || lastPointerInputWasTouch;
+	lastPointerInputWasTouch = false;
+	lastPointerInputWasPen = false;
+}
+
+void inputNotePenPointerInput()
+{
+	noteMousePointerInput();
+	lastPointerInputWasPen = true;
+}
+
+bool inputLastPointerInputWasPen()
+{
+	return lastPointerInputWasPen && !lastPointerInputWasTouch;
+}
+
+void inputNotePenEraserTouch()
+{
+	penEraserTouched = true;
+}
+
+bool inputPenEraserPressed()
+{
+	return penEraserTouched;
+}
+
+Vector2i inputLogicalPosFromWindow(float x, float y)
+{
+	return Vector2i(static_cast<int>(x / current_displayScaleFactor), static_cast<int>(y / current_displayScaleFactor));
+}
+
+bool inputMouseTookOverPointer()
+{
+	return mouseTookOverPointer;
+}
+
+void inputNoteTouchPointerInput()
+{
+	lastPointerInputWasTouch = true;
+}
+
+InputSource inputActiveSource()
+{
+	if (isGamepadActiveInput())
+	{
+		return InputSource::Gamepad;
+	}
+	return (lastPointerInputWasTouch) ? InputSource::Touch : InputSource::KeyboardMouse;
+}
+
 bool inputHasPhysicalKeyboard()
 {
 	return SDL_HasKeyboard();
@@ -1617,6 +1957,9 @@ MousePresses const &inputGetClicks()
  */
 void inputNewFrame(void)
 {
+	mouseTookOverPointer = false;
+	penEraserTouched = false;
+
 	// handle the keyboard
 	for (unsigned int i = 0; i < KEY_MAXSCAN; i++)
 	{
@@ -1651,10 +1994,12 @@ void inputNewFrame(void)
 	}
 	mousePresses.clear();
 	mouseWheelSpeed = Vector2i(0, 0);
+	mouseWheelSpeedPrecise = Vector2f(0.f, 0.f);
+	mouseWheelPrecise = false;
 
 	// handle gestures (consume any unconsumed updates)
-	std::ignore = consumePinchGestureScaleUpdate();
-	std::ignore = consumePanGestureDeltaUpdate();
+	std::ignore = consumeTouchTransform(TouchRoute::Ui);
+	std::ignore = consumeTouchTransform(TouchRoute::World);
 
 	wzGamepadNewFrame();
 }
@@ -1748,6 +2093,16 @@ Vector2i const& getMouseWheelSpeed()
 	return mouseWheelSpeed;
 }
 
+Vector2f const& getMouseWheelSpeedPrecise()
+{
+	return mouseWheelSpeedPrecise;
+}
+
+bool mouseWheelIsPrecise()
+{
+	return mouseWheelPrecise;
+}
+
 Vector2i mousePressPos_DEPRECATED(MOUSE_KEY_CODE code)
 {
 	return aMouseState[code].pressPos;
@@ -1805,181 +2160,6 @@ bool mouseDrag(MOUSE_KEY_CODE code, UDWORD *px, UDWORD *py)
 	return false;
 }
 
-// Helper to compute Euclidean distance between two arbitrary points
-float calculateEuclideanDistance(float x1, float y1, float x2, float y2)
-{
-	return std::sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
-}
-
-static void inputHandleTouchFingerEvent(const SDL_TouchFingerEvent &touchFingerEvent)
-{
-	switch (touchFingerEvent.type)
-	{
-		case SDL_EVENT_FINGER_DOWN:
-			lastPointerInputWasTouch = true;
-			// Register new finger contact. Store incoming position as both current and previous.
-			debug(LOG_NEVER, "Finger down: %" PRIu64, touchFingerEvent.fingerID);
-			touchPoints.push_back({
-				touchFingerEvent.fingerID,
-				touchFingerEvent.x, touchFingerEvent.y,
-				touchFingerEvent.x, touchFingerEvent.y
-			});
-			break;
-		case SDL_EVENT_FINGER_UP:
-		case SDL_EVENT_FINGER_CANCELED:
-		{
-			// Evict finger contact on lift
-			debug(LOG_NEVER, "Finger up: %" PRIu64, touchFingerEvent.fingerID);
-
-			// 1. Reorder elements and get the logical end
-			auto remove_it = std::remove_if(touchPoints.begin(), touchPoints.end(), [&](const TrackedFinger& f) { return f.id == touchFingerEvent.fingerID; });
-
-			// 2. Check if the iterator reached the end
-			bool items_erased = (remove_it != touchPoints.end());
-
-			// 3. Physically erase the elements
-			if (items_erased)
-			{
-				touchPoints.erase(remove_it, touchPoints.end());
-
-				if (pinchActive == PinchActiveState::Active_SDLFingerEvents)
-				{
-					pinchActive = PinchActiveState::Inactive;
-				}
-				panActive = false;
-			}
-			break;
-		}
-
-		case SDL_EVENT_FINGER_MOTION:
-			// Update specific finger positioning tracking matching this hardware interaction id
-			for (auto& f : touchPoints)
-			{
-				if (f.id == touchFingerEvent.fingerID)
-				{
-					f.previousX = f.currentX;
-					f.previousY = f.currentY;
-					f.currentX = touchFingerEvent.x;
-					f.currentY = touchFingerEvent.y;
-					break;
-				}
-			}
-
-			// If exactly two fingers are actively tracing the display screen, calculate two-finger gestures
-			if (touchPoints.size() == 2)
-			{
-				debug(LOG_NEVER, "FingerEvent: Moving %zu fingers", touchPoints.size());
-
-				const auto& f1 = touchPoints[0];
-				const auto& f2 = touchPoints[1];
-
-				if (pinchActive == PinchActiveState::Inactive || pinchActive == PinchActiveState::Active_SDLFingerEvents)
-				{
-					// CALCULATE PINCH (SCALE DELTA)
-					float previousDistance = calculateEuclideanDistance(f1.previousX, f1.previousY, f2.previousX, f2.previousY);
-					float currentDistance  = calculateEuclideanDistance(f1.currentX, f1.currentY, f2.currentX, f2.currentY);
-
-					// Prevent division-by-zero crashes if fingers overlap precisely
-					if (previousDistance > 0.0001f && currentDistance > 0.0001f)
-					{
-						float scaleFactor = currentDistance / previousDistance;
-						debug(LOG_INPUT, "FingerEvent Pinch Scale: %f", scaleFactor);
-
-						pinchScaleCumulative = pinchScaleCumulative.value_or(1.0f) * scaleFactor;
-						pinchActive = PinchActiveState::Active_SDLFingerEvents;
-					}
-				}
-
-				// CALCULATE PAN (CENTROID TRANSLATION DELTA)
-				// Find the average center midpoint of the old step vs the current step
-				float previousCenterY = (f1.previousY + f2.previousY) * 0.5f;
-				float previousCenterX = (f1.previousX + f2.previousX) * 0.5f;
-
-				float currentCenterX  = (f1.currentX + f2.currentX) * 0.5f;
-				float currentCenterY  = (f1.currentY + f2.currentY) * 0.5f;
-
-				float deltaX = currentCenterX - previousCenterX;
-				float deltaY = currentCenterY - previousCenterY;
-
-				float deltaXScreenPoints = (deltaX * screenWidth);
-				float deltaYScreenPoints = (deltaY * screenHeight);
-
-				debug(LOG_NEVER, "FingerEvent Pan: (deltaXScreenPts: %f, deltaYScreenPts: %f)", deltaXScreenPoints, deltaYScreenPoints);
-
-				auto updatedPanDelta = panScreenPointsCumulative.value_or(PanGestureDeltaScreenPts{0.f, 0.f});
-				updatedPanDelta.deltaX += deltaXScreenPoints;
-				updatedPanDelta.deltaY += deltaYScreenPoints;
-				panScreenPointsCumulative = updatedPanDelta;
-				panActive = true;
-			}
-			break;
-
-		default:
-			break;
-	}
-}
-
-// Returns a float if pinch gesture is in progress
-optional<float> consumePinchGestureScaleUpdate()
-{
-	auto result = pinchScaleCumulative;
-	if (pinchActive != PinchActiveState::Inactive)
-	{
-		pinchScaleCumulative = 1.0f;
-	}
-	else
-	{
-		pinchScaleCumulative.reset();
-	}
-	return result;
-}
-
-optional<PanGestureDeltaScreenPts> consumePanGestureDeltaUpdate()
-{
-	auto result = panScreenPointsCumulative;
-	if (panActive)
-	{
-		panScreenPointsCumulative = PanGestureDeltaScreenPts{0.f,0.f};
-	}
-	else
-	{
-		panScreenPointsCumulative.reset();
-	}
-	return result;
-}
-
-#if defined(WZ_SDL_PINCH_EVENTS_SUPPORTED)
-/*!
- * Handle pinch events
- */
-static void inputHandlePinchEvent(SDL_PinchFingerEvent *pinchEvent)
-{
-	switch (pinchEvent->type)
-	{
-		case SDL_EVENT_PINCH_BEGIN:
-			debug(LOG_INPUT, "Pinch event: begin");
-			pinchActive = PinchActiveState::Active_SDLPinchEvent; // native pinch events always take precedence over calculated finger pinch events
-			pinchScaleCumulative = pinchScaleCumulative.value_or(1.0f);
-			break;
-		case SDL_EVENT_PINCH_UPDATE:
-			if (pinchActive == PinchActiveState::Active_SDLPinchEvent)
-			{
-				debug(LOG_INPUT, "Pinch event: update (scale: %f)", pinchEvent->scale);
-				pinchScaleCumulative = pinchScaleCumulative.value_or(1.0f) * pinchEvent->scale;
-			}
-			break;
-		case SDL_EVENT_PINCH_END:
-			if (pinchActive == PinchActiveState::Active_SDLPinchEvent)
-			{
-				debug(LOG_INPUT, "Pinch event: end");
-				pinchActive = PinchActiveState::Inactive;
-			}
-			break;
-		default:
-			break;
-	}
-}
-#endif
 
 /*!
  * Update keyboard key state from a press or release
@@ -2144,6 +2324,7 @@ void inputhandleText(SDL_TextInputEvent *Tevent)
 void inputAddMouseWheelScroll(Vector2i delta)
 {
 	mouseWheelSpeed += delta;
+	mouseWheelSpeedPrecise += Vector2f(delta);
 
 	if (delta.x > 0 || delta.y > 0)
 	{
@@ -2162,6 +2343,12 @@ static void inputHandleMouseWheelEvent(SDL_MouseWheelEvent *wheel)
 	wzGamepadNotifyNonGamepadInput();
 
 	inputAddMouseWheelScroll(Vector2i(wheel->integer_x, wheel->integer_y));
+	// (inputAddMouseWheelScroll() adds the whole notches)
+	mouseWheelSpeedPrecise += Vector2f(wheel->x, wheel->y) - Vector2f(static_cast<float>(wheel->integer_x), static_cast<float>(wheel->integer_y));
+	if (wheel->x != std::trunc(wheel->x) || wheel->y != std::trunc(wheel->y))
+	{
+		mouseWheelPrecise = true;
+	}
 
 	// sub-integer wheel movement still registers a direction press
 	if (wheel->x > 0 || wheel->y > 0)
@@ -2239,6 +2426,28 @@ void inputSetMouseButton(MOUSE_KEY_CODE mouseKeyCode, bool pressed, Vector2i log
 	}
 }
 
+void inputCancelMouseButton(MOUSE_KEY_CODE mouseKeyCode)
+{
+	switch (aMouseState[mouseKeyCode].state)
+	{
+		case KEY_PRESSED:
+		case KEY_DOWN:
+		case KEY_DRAG:
+		case KEY_DOUBLECLICK:
+			break;
+		default:
+			return;
+	}
+	MousePress mousePress;
+	mousePress.action = MousePress::Cancel;
+	mousePress.key = mouseKeyCode;
+	mousePress.pos = Vector2i(mouseXPos, mouseYPos);
+	mousePresses.push_back(mousePress);
+
+	aMouseState[mouseKeyCode].state = KEY_UP;
+	aMouseState[mouseKeyCode].lastdown = 0;
+}
+
 /*!
  * Handle mouse button events (We can handle up to 5)
  */
@@ -2246,7 +2455,7 @@ static void inputHandleMouseButtonEvent(SDL_MouseButtonEvent *buttonEvent)
 {
 	if (buttonEvent->which != SDL_TOUCH_MOUSEID)
 	{
-		lastPointerInputWasTouch = false;
+		noteMousePointerInput();
 	}
 	Vector2i logicalPos((int)((float)buttonEvent->x / current_displayScaleFactor), (int)((float)buttonEvent->y / current_displayScaleFactor));
 	if (wzGamepadNotifyNonGamepadInput())
@@ -2308,7 +2517,7 @@ static void inputHandleMouseMotionEvent(SDL_MouseMotionEvent *motionEvent)
 	case SDL_EVENT_MOUSE_MOTION :
 		if (motionEvent->which != SDL_TOUCH_MOUSEID)
 		{
-			lastPointerInputWasTouch = false;
+			noteMousePointerInput();
 		}
 		if (wzGamepadNotifyNonGamepadInput())
 		{
@@ -2329,6 +2538,29 @@ void wzWarpMouseToLogicalPos(int logicalX, int logicalY)
 {
 	ASSERT_OR_RETURN(, WZwindow != nullptr, "No window available");
 	SDL_WarpMouseInWindow(WZwindow, (float)logicalX * current_displayScaleFactor, (float)logicalY * current_displayScaleFactor);
+}
+
+void wzSimulateTouch(int phase, int logicalX, int logicalY)
+{
+	ASSERT_OR_RETURN(, WZwindow != nullptr, "No window available");
+	const float x = (float)logicalX * current_displayScaleFactor;
+	const float y = (float)logicalY * current_displayScaleFactor;
+	const SDL_WindowID windowID = SDL_GetWindowID(WZwindow);
+	int sizeW = 1;
+	int sizeH = 1;
+	SDL_GetWindowSize(WZwindow, &sizeW, &sizeH);
+
+	SDL_Event finger;
+	SDL_zero(finger);
+	finger.type = (phase == 0) ? SDL_EVENT_FINGER_DOWN : (phase == 1 ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_UP);
+	finger.tfinger.touchID = WZ_SIMULATED_TOUCH_ID;
+	finger.tfinger.fingerID = 1;
+	finger.tfinger.x = x / (float)std::max(1, sizeW);
+	finger.tfinger.y = y / (float)std::max(1, sizeH);
+	finger.tfinger.pressure = (phase == 2) ? 0.f : 1.f;
+	finger.tfinger.windowID = windowID;
+
+	SDL_PushEvent(&finger);
 }
 
 static int copied_argc = 0;
@@ -2392,6 +2624,63 @@ void handleWindowSizeChange(unsigned int oldWidth, unsigned int oldHeight, unsig
 	handleGameScreenSizeChange(oldScreenWidth, oldScreenHeight, newScreenWidth, newScreenHeight);
 
 	gfx_api::context::get().handleWindowSizeChange(oldWidth, oldHeight, newWidth, newHeight);
+}
+
+static optional<WzScreenInsets> safeAreaInsetsOverride;
+static WzScreenInsets laidOutSafeAreaInsets;
+
+WzScreenInsets wzGetSafeAreaInsets()
+{
+	if (safeAreaInsetsOverride.has_value())
+	{
+		return safeAreaInsetsOverride.value();
+	}
+	SDL_Rect safe;
+	int width = 0, height = 0;
+	if (WZwindow == nullptr || !SDL_GetWindowSafeArea(WZwindow, &safe) || !SDL_GetWindowSize(WZwindow, &width, &height) || safe.w <= 0 || safe.h <= 0)
+	{
+		return {};
+	}
+	// In window units: divided by the display scale as for the game's screen size (handleWindowSizeChange), rounded up
+	auto toScreen = [](int windowUnits) -> int {
+		const float units = static_cast<float>(std::max(windowUnits, 0));
+		return static_cast<int>(std::ceil((current_displayScaleFactor > 1.0f) ? units / current_displayScaleFactor : units));
+	};
+	WzScreenInsets insets;
+	insets.left = toScreen(safe.x);
+	insets.top = toScreen(safe.y);
+	insets.right = toScreen(width - (safe.x + safe.w));
+	insets.bottom = toScreen(height - (safe.y + safe.h));
+	return insets;
+}
+
+/// The insets changed without the screen's size changing: lay the game out again
+static void safeAreaInsetsMayHaveChanged()
+{
+	const WzScreenInsets insets = wzGetSafeAreaInsets();
+	if (insets == laidOutSafeAreaInsets)
+	{
+		return;
+	}
+	debug(LOG_WZ, "Safe area insets: left %d, top %d, right %d, bottom %d", insets.left, insets.top, insets.right, insets.bottom);
+	laidOutSafeAreaInsets = insets;
+	if (WZwindow != nullptr)
+	{
+		handleGameScreenSizeChange(screenWidth, screenHeight, screenWidth, screenHeight);
+	}
+}
+
+void wzSetSafeAreaInsetsOverride(optional<WzScreenInsets> insets)
+{
+	if (insets.has_value())
+	{
+		insets->left = std::max(insets->left, 0);
+		insets->top = std::max(insets->top, 0);
+		insets->right = std::max(insets->right, 0);
+		insets->bottom = std::max(insets->bottom, 0);
+	}
+	safeAreaInsetsOverride = insets;
+	safeAreaInsetsMayHaveChanged();
 }
 
 void wzProcessPendingWindowChanges()
@@ -3029,7 +3318,7 @@ bool shouldResetGfxBackendPrompt_internal(video_backend currentBackend, video_ba
 	messageString += "Do you want to reset the graphics backend to: " + to_display_string(newBackend) + "?";
 	const SDL_MessageBoxData messageboxdata = {
 		SDL_MESSAGEBOX_ERROR, /* .flags */
-		WZwindow, /* .window */
+		dialogParentWindow(), /* .window */
 		titleString.c_str(), /* .title */
 		messageString.c_str(), /* .message */
 		SDL_arraysize(buttons), /* .numbuttons */
@@ -3842,7 +4131,7 @@ void failedToInitializeAnyGraphicsBackendMessage_internal(const std::vector<std:
 	messageString += _("Please update and/or reinstall your graphics drivers, and check your system settings.");
 	const SDL_MessageBoxData messageboxdata = {
 		SDL_MESSAGEBOX_ERROR, /* .flags */
-		WZwindow, /* .window */
+		dialogParentWindow(), /* .window */
 		titleString.c_str(), /* .title */
 		messageString.c_str(), /* .message */
 		SDL_arraysize(buttons), /* .numbuttons */
@@ -3896,6 +4185,13 @@ bool wzMainScreenSetup(optional<video_backend> backend, int antialiasing, WINDOW
 		debug(LOG_WARNING, "Failed to set hint: SDL_HINT_MOUSE_DPI_SCALE_CURSORS");
 	}
 #endif
+
+	// The pointer events for touch are made in sdl_touch.cpp
+	if (!SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"))
+	{
+		debug(LOG_WARNING, "Failed to set hint: SDL_HINT_TOUCH_MOUSE_EVENTS");
+	}
+	inputInitialisePen();
 
 	int minOnFocusLossSettingVal = war_getMinimizeOnFocusLoss();
 	if (minOnFocusLossSettingVal < -1 || minOnFocusLossSettingVal > 1)
@@ -4151,6 +4447,8 @@ static void handleActiveEvent(SDL_Event *event)
 		case SDL_EVENT_WINDOW_RESIZED :
 		case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED :
 			debug(LOG_WZ, "Window %d resized to %dx%d", event->window.windowID, event->window.data1, event->window.data2);
+			// (a finger's earlier positions are in the old logical size)
+			resetTouchGestureState();
 			{
 				unsigned int oldWindowWidth = windowWidth;
 				unsigned int oldWindowHeight = windowHeight;
@@ -4243,7 +4541,7 @@ static void handleActiveEvent(SDL_Event *event)
 				aKeyState[i].state = KEY_UP;
 				actualKeyState[i].state = KEY_UP;
 			}
-			touchPoints.clear();
+			resetTouchGestureState();
 			wzGamepadResetInputState();
 			break;
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED :
@@ -4252,6 +4550,7 @@ static void handleActiveEvent(SDL_Event *event)
 			break;
 		case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED :
 		{
+			resetTouchGestureState();
 			SDL_Window *window = SDL_GetWindowFromEvent(event);
 			if (window)
 			{
@@ -4265,6 +4564,9 @@ static void handleActiveEvent(SDL_Event *event)
 		case SDL_EVENT_WINDOW_DISPLAY_CHANGED :
 			debug(LOG_WZ, "Window %d moved to display %d", event->window.windowID, (int)event->window.data1);
 			markDisplayRefreshRateCacheDirty();
+			break;
+		case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED :
+			safeAreaInsetsMayHaveChanged();
 			break;
 		default:
 			debug(LOG_WZ, "Window %d got unknown event %d", event->window.windowID, event->window.type);
@@ -4291,7 +4593,11 @@ void wzEventLoopOneFrame(void* arg)
 	// Run work posted with wzAsyncExecOnMainThread.
 	// (Before polling, so SDL events that an exec causes - ex. from SDL_SetWindowSize - are handled this frame.)
 	wzProcessMainThreadExecs();
+#if defined(__EMSCRIPTEN__)
+	wzCheckFilePicked();
+#endif
 
+	const Uint64 eventsPolledAtNs = SDL_GetTicksNS();
 	/* Deal with any windows messages */
 	while (SDL_PollEvent(&event))
 	{
@@ -4311,6 +4617,15 @@ void wzEventLoopOneFrame(void* arg)
 		case SDL_EVENT_MOUSE_WHEEL:
 			inputHandleMouseWheelEvent(&event.wheel);
 			break;
+		case SDL_EVENT_PEN_PROXIMITY_IN:
+		case SDL_EVENT_PEN_PROXIMITY_OUT:
+		case SDL_EVENT_PEN_DOWN:
+		case SDL_EVENT_PEN_UP:
+		case SDL_EVENT_PEN_BUTTON_DOWN:
+		case SDL_EVENT_PEN_BUTTON_UP:
+		case SDL_EVENT_PEN_MOTION:
+			inputHandlePenEvent(event);
+			break;
 		case SDL_EVENT_TEXT_INPUT:	// SDL now handles text input differently
 			inputhandleText(&event.text);
 			break;
@@ -4327,11 +4642,25 @@ void wzEventLoopOneFrame(void* arg)
 			inputHandlePinchEvent(&event.pinch);
 			break;
 #endif
+		case SDL_EVENT_WILL_ENTER_BACKGROUND:
+			resetTouchGestureState();
+			break;
 		case SDL_EVENT_GAMEPAD_ADDED:
 		case SDL_EVENT_GAMEPAD_REMOVED:
 		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 		case SDL_EVENT_GAMEPAD_BUTTON_UP:
 			wzGamepadHandleSDLEvent(event);
+			break;
+		case SDL_EVENT_DROP_FILE:
+			if (fileDropHandler && event.drop.data)
+			{
+				auto handler = fileDropHandler;
+				handler(std::string(event.drop.data));
+			}
+			else if (event.drop.data)
+			{
+				wzReleasePickedFile(event.drop.data);
+			}
 			break;
 		case SDL_EVENT_QUIT:
 #if defined(__EMSCRIPTEN__)
@@ -4372,6 +4701,7 @@ void wzEventLoopOneFrame(void* arg)
 
 	processScreenSizeChangeNotificationIfNeeded();
 	wzGamepadUpdate();			// poll gamepad axis state
+	inputTouchEndFrame(eventsPolledAtNs);
 	mainLoop();				// WZ does its thing
 	inputNewFrame();			// reset input states
 #if defined(__EMSCRIPTEN__)
@@ -4408,6 +4738,16 @@ void wzPumpEventsWhileLoading()
 {
 	// SDL backend implementation of the platform hook documented in wzapp.h.
 	SDL_PumpEvents();
+}
+
+void wzHideWindow()
+{
+	if (WZwindow == nullptr)
+	{
+		return;
+	}
+	SDL_HideWindow(WZwindow);
+	SDL_PumpEvents(); // (nothing pumps events after this)
 }
 
 void wzShutdown()

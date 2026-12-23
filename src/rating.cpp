@@ -141,7 +141,7 @@ namespace wz::rating {
 		{ std::lock_guard l(mutex);
 			if(elo.empty()) return;
 
-			auto public_key = base64Encode(stats.identity.toBytes(EcKey::Privacy::Public));
+			auto public_key = base64Encode(stats.identity.ed25519Key().toBytes(EcKey::Privacy::Public));
 
 			{ const auto it = public_keys.find(public_key);
 				if (it != public_keys.end()) public_key = it->second;

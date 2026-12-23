@@ -48,7 +48,18 @@ uint64_t RenderTopologySnapshot::topologyHash() const
 		sceneEffects.ssr ? 1u : 0u,
 		sceneEffects.fog ? 1u : 0u,
 		sceneEffects.rangeRings ? 1u : 0u,
-		sceneEffects.bloom ? 1u : 0u);
+		sceneEffects.bloom ? 1u : 0u,
+		sceneEffects.contactShadows ? 1u : 0u,
+		sceneEffects.menuBlur ? 1u : 0u,
+		sceneEffects.menuShadowAtlasSize > 0u ? 1u : 0u,
+		sceneEffects.menuDof ? 1u : 0u,
+		sceneEffects.menuHaze ? 1u : 0u,
+		sceneEffects.menuFloorShadow ? 1u : 0u,
+		sceneEffects.menuLensFx ? 1u : 0u,
+		sceneEffects.menuDetail ? 1u : 0u,
+		sceneEffects.menuAccum ? 1u : 0u,
+		sceneEffects.menuReflection ? 1u : 0u,
+		sceneEffects.menuSmaa ? 1u : 0u);
 	return static_cast<uint64_t>(h);
 }
 
@@ -65,7 +76,12 @@ uint64_t RenderTopologySnapshot::materializeHash() const
 		sceneEffects.ssaoResolution.generateDivisor,
 		sceneEffects.ssaoResolution.blurDivisor,
 		sceneEffects.ssrResolution.generateDivisor,
-		sceneEffects.ssrResolution.blurDivisor);
+		sceneEffects.ssrResolution.blurDivisor,
+		sceneEffects.contactShadowsResolution.generateDivisor,
+		sceneEffects.contactShadowsResolution.blurDivisor,
+		sceneEffects.menuShadowAtlasSize,
+		sceneEffects.menuHandoffWidth,
+		sceneEffects.menuHandoffHeight);
 	return static_cast<uint64_t>(h);
 }
 
@@ -109,6 +125,11 @@ RenderTopologySnapshot snapshot(const IRenderTopologyQuery& query)
 		snapshot.sceneBlitColorLoad = AttachmentLoadOp::Load;
 	}
 
+	if (snapshot.screenKind == RenderScreenKind::Loading && query.loadingHandoff())
+	{
+		snapshot.features |= RenderFeatures::LoadingHandoff;
+	}
+
 	if (snapshot.screenKind == RenderScreenKind::InGame)
 	{
 		if (query.inGameWorldFrozen())
@@ -138,6 +159,59 @@ RenderTopologySnapshot snapshot(const IRenderTopologyQuery& query)
 		}
 	}
 
+	if (snapshot.screenKind == RenderScreenKind::Title && query.titleSceneActive())
+	{
+		snapshot.features |= RenderFeatures::TitleScene3D;
+		const SceneEffectSurfaces titleEffects = query.sceneEffectSurfaces();
+		if (titleEffects.menuShadowAtlasSize > 0 && query.titleSceneShadows())
+		{
+			snapshot.features |= RenderFeatures::TitleSceneShadows;
+			if (titleEffects.menuFloorShadow)
+			{
+				snapshot.features |= RenderFeatures::TitleSceneFloorShadow;
+			}
+		}
+		if (titleEffects.menuLensFx && titleEffects.menuBlur)
+		{
+			snapshot.features |= RenderFeatures::TitleSceneLensFx;
+		}
+		if (titleEffects.menuDof && !snapshot.sceneMsaa)
+		{
+			snapshot.features |= RenderFeatures::TitleSceneDof;
+		}
+		if (titleEffects.menuDetail && !snapshot.sceneMsaa)
+		{
+			snapshot.features |= RenderFeatures::TitleSceneDetail;
+			// (the haze needs the shadow atlas, and the detail pass to add it)
+			if (titleEffects.menuHaze && (snapshot.features & RenderFeatures::TitleSceneShadows))
+			{
+				snapshot.features |= RenderFeatures::TitleSceneHaze;
+			}
+		}
+		if (titleEffects.menuAccum && !snapshot.sceneMsaa)
+		{
+			snapshot.features |= RenderFeatures::TitleSceneAccum;
+		}
+		// (the reflection is lit with the shadow atlas, and has no multisampled variant)
+		if (titleEffects.menuReflection && !snapshot.sceneMsaa && (snapshot.features & RenderFeatures::TitleSceneShadows))
+		{
+			snapshot.features |= RenderFeatures::TitleSceneReflection;
+		}
+		// (with scene MSAA, the scene is anti-aliased already)
+		if (titleEffects.menuSmaa && !snapshot.sceneMsaa)
+		{
+			snapshot.features |= RenderFeatures::TitleSceneSmaa;
+		}
+		if (query.hdrSceneActive())
+		{
+			snapshot.features |= RenderFeatures::HdrScene;
+		}
+		if (query.titleSceneHandoff())
+		{
+			snapshot.features |= RenderFeatures::TitleSceneHandoff;
+		}
+	}
+
 	const auto drawable = query.drawableDimensions();
 	snapshot.drawableW = drawable.first;
 	snapshot.drawableH = drawable.second;
@@ -158,6 +232,12 @@ RenderTopologySnapshot snapshot(const IRenderTopologyQuery& query)
 	};
 	deriveDownsample(ScenePostEffectId::Ssao, RenderFeatures::SSAODownsample);
 	deriveDownsample(ScenePostEffectId::Ssr, RenderFeatures::SSRDownsample);
+	if (snapshot.screenKind == RenderScreenKind::InGame
+		&& snapshot.sceneEffects.contactShadows
+		&& blurIsCoarser(snapshot.sceneW, snapshot.sceneH, snapshot.sceneEffects.contactShadowsResolution))
+	{
+		snapshot.features |= RenderFeatures::ContactShadowsDownsample;
+	}
 
 	return snapshot;
 }

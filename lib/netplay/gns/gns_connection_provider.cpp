@@ -252,7 +252,13 @@ void GNSConnectionProvider::ServerConnectionStateChanged(SteamNetConnectionStatu
 		break;
 	case k_ESteamNetworkingConnectionState_Connecting:
 	{
-		ASSERT(pInfo->m_info.m_hListenSocket == connProvider->activeListenSocket_.first, "Unexpected listen socket handle");
+		if (connProvider->activeListenSocket_.second == nullptr || pInfo->m_info.m_hListenSocket != connProvider->activeListenSocket_.first)
+		{
+			// NOTE: GNS still delivers callbacks that were queued before the listen socket was closed.
+			debug(LOG_NET, "ServerConnectionStateChanged: Connection %u for a listen socket that is gone", pInfo->m_hConn);
+			connProvider->networkInterface_->CloseConnection(pInfo->m_hConn, 0, nullptr, false);
+			break;
+		}
 		if (connProvider->networkInterface_->AcceptConnection(pInfo->m_hConn) != k_EResultOK)
 		{
 			debug(LOG_WARNING, "ServerConnectionStateChanged: Failed to accept connection %u", pInfo->m_hConn);
@@ -272,8 +278,16 @@ void GNSConnectionProvider::ServerConnectionStateChanged(SteamNetConnectionStatu
 	{
 		std::unique_lock lock(connProvider->activeClientsMtx_);
 
-		ASSERT(connProvider->activeClients_.count(pInfo->m_hConn) != 0, "Expected to be a connection that we are aware of");
-		ASSERT(pInfo->m_info.m_hListenSocket == connProvider->activeListenSocket_.first, "Unexpected listen socket handle");
+		if (connProvider->activeClients_.count(pInfo->m_hConn) == 0)
+		{
+			break; // Already disposed of
+		}
+		if (connProvider->activeListenSocket_.second == nullptr || pInfo->m_info.m_hListenSocket != connProvider->activeListenSocket_.first)
+		{
+			lock.unlock();
+			connProvider->disposeConnectionImpl(pInfo->m_hConn);
+			break;
+		}
 		connProvider->activeListenSocket_.second->addPendingAcceptedConnection(pInfo->m_hConn);
 		break;
 	}
@@ -337,11 +351,32 @@ PortMappingInternetProtocolMask GNSConnectionProvider::portMappingProtocolTypes(
 	return static_cast<PortMappingInternetProtocolMask>(PortMappingInternetProtocol::UDP_IPV4) | static_cast<PortMappingInternetProtocolMask>(PortMappingInternetProtocol::UDP_IPV6);
 }
 
-void GNSConnectionProvider::registerAcceptedConnection(GNSClientConnection* conn)
+void GNSConnectionProvider::listenSocketDestroyed(const GNSListenSocket* sock)
 {
-	ASSERT_OR_RETURN(, conn->isValid(), "Invalid GNS client connection handle");
+	if (activeListenSocket_.second == sock)
+	{
+		activeListenSocket_ = { k_HSteamListenSocket_Invalid, nullptr };
+	}
+}
+
+void GNSConnectionProvider::disposeUnacceptedConnection(HSteamNetConnection hConn)
+{
+	disposeConnectionImpl(hConn);
+}
+
+GNSClientConnection* GNSConnectionProvider::acceptPendingConnection(HSteamNetConnection hConn)
+{
+	ASSERT_OR_RETURN(nullptr, hConn != k_HSteamNetConnection_Invalid, "Invalid GNS connection handle");
 	std::unique_lock lock(activeClientsMtx_);
-	activeClients_[conn->connectionHandle()] = conn;
+	const auto it = activeClients_.find(hConn);
+	if (it == activeClients_.end())
+	{
+		return nullptr; // Disposed of while queued
+	}
+	ASSERT_OR_RETURN(nullptr, it->second == nullptr, "Connection %u already has a connection object", hConn);
+	auto conn = new GNSClientConnection(*this, WzCompressionProvider::Instance(), PendingWritesManagerMap::instance().get(type()), networkInterface_, hConn);
+	it->second = conn;
+	return conn;
 }
 
 void GNSConnectionProvider::disposeConnection(IClientConnection* conn)
@@ -349,6 +384,28 @@ void GNSConnectionProvider::disposeConnection(IClientConnection* conn)
 	auto* gnsConn = dynamic_cast<GNSClientConnection*>(conn);
 	ASSERT_OR_RETURN(, gnsConn != nullptr, "Expected GNSClientConnection instance");
 	disposeConnectionImpl(gnsConn->connectionHandle());
+}
+
+void GNSConnectionProvider::detachConnection(IClientConnection* conn)
+{
+	auto* gnsConn = dynamic_cast<GNSClientConnection*>(conn);
+	ASSERT_OR_RETURN(, gnsConn != nullptr, "Expected GNSClientConnection instance");
+
+	if (auto* pollGroup = gnsConn->getPollGroup())
+	{
+		pollGroup->remove(gnsConn);
+	}
+	if (!gnsConn->isValid())
+	{
+		return; // Already disposed of, and no longer in `activeClients_`
+	}
+	// NOTE: The GNS handle is left open for the pending writes. `~GNSClientConnection()` closes it.
+	std::unique_lock lock(activeClientsMtx_);
+	const auto it = activeClients_.find(gnsConn->connectionHandle());
+	if (it != activeClients_.end() && it->second == gnsConn)
+	{
+		activeClients_.erase(it);
+	}
 }
 
 void GNSConnectionProvider::disposeConnectionImpl(HSteamNetConnection hConn)
@@ -359,6 +416,8 @@ void GNSConnectionProvider::disposeConnectionImpl(HSteamNetConnection hConn)
 	}
 	std::unique_lock lock(activeClientsMtx_);
 	const auto connIt = activeClients_.find(hConn);
+	// NOTE: Handles that aren't in `activeClients_` are left alone. They were either closed here already,
+	// or belong to a connection passed to `detachConnection()`, which closes its handle when it's destroyed.
 	if (connIt != activeClients_.end())
 	{
 		GNSClientConnection* conn = connIt->second;
@@ -383,9 +442,9 @@ void GNSConnectionProvider::disposeConnectionImpl(HSteamNetConnection hConn)
 			// This call renders the current connection object invalid!
 			conn->expireConnectionHandle();
 		}
+		// Close the internal GNS connection handle
+		networkInterface_->CloseConnection(hConn, 0, nullptr, true);
 	}
-	// Close the internal GNS connection handle
-	networkInterface_->CloseConnection(hConn, 0, nullptr, true);
 }
 
 } // namespace gns

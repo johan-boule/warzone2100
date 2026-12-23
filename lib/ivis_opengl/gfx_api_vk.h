@@ -24,6 +24,13 @@
 #include "vk/vulkan_hpp_include.h"
 #include "vk/wz_vk.h"
 
+// VK_EXT_present_timing needs Vulkan headers 1.4.335+ (older headers build with VK_GOOGLE_display_timing only)
+#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
+# define WZ_VK_PRESENT_TIMING_EXT 1
+#else
+# define WZ_VK_PRESENT_TIMING_EXT 0
+#endif
+
 #include "lib/framework/frame.h"
 #include "lib/framework/hash_combine.h"
 
@@ -171,6 +178,7 @@ private:
 
 struct VkRoot; // forward-declare
 struct VkPSO; // forward-declare
+struct VkComputePSO;
 struct buffering_mechanism;
 
 namespace gfx_api::vk
@@ -245,6 +253,7 @@ struct perFrameResources_t
 	};
 	DescriptorPoolsContainer combinedImageSamplerDescriptorPools;
 	DescriptorPoolsContainer uniformDynamicDescriptorPools;
+	DescriptorPoolsContainer storageImageDescriptorPools;
 	uint32_t numalloc = 0;
 	vk::CommandPool pool;
 	vk::Fence previousSubmission;
@@ -255,6 +264,7 @@ struct perFrameResources_t
 	std::vector<vk::DeviceMemory> devicememory_to_free;
 	std::vector<VmaAllocation> vmamemory_to_free;
 	std::vector<VkPSO*> pso_to_delete;
+	std::vector<VkComputePSO*> compute_pso_to_delete;
 	std::vector<vk::Framebuffer> fbo_to_delete;
 
 	BlockBufferAllocator stagingBufferAllocator;
@@ -433,9 +443,13 @@ struct VkPSO final
 	bool hasSpecializationConstant_ShadowConstants = false;
 	bool hasSpecializationConstant_PointLightConstants = false;
 
-private:
+	friend struct VkComputePSO;
+
+public:
 	// Read shader into text buffer
 	static std::vector<uint32_t> readShaderBuf(const std::string& name);
+
+private:
 
 	vk::ShaderModule get_module(const std::string& name, const WZ_vk::DispatchLoaderDynamic& vkDynLoader);
 
@@ -449,7 +463,7 @@ private:
 
 	static vk::Format to_vk(const gfx_api::vertex_attribute_type& type);
 
-	vk::SamplerCreateInfo to_vk(const gfx_api::sampler_type& type, const gfx_api::pixel_format_target& target, gfx_api::border_color border);
+	static vk::SamplerCreateInfo to_vk(const gfx_api::sampler_type& type, const gfx_api::pixel_format_target& target, gfx_api::border_color border, float maxSamplerAnisotropy);
 
 	static vk::PrimitiveTopology to_vk(const gfx_api::primitive_type& primitive);
 
@@ -474,6 +488,63 @@ public:
 
 private:
 	const VkRoot* root;
+};
+
+struct VkComputePSO final : public gfx_api::compute_pipeline_state_object
+{
+	vk::Device dev;
+	const WZ_vk::DispatchLoaderDynamic* pVkDynLoader = nullptr;
+	const VkRoot* root = nullptr;
+	vk::Pipeline object;
+	vk::PipelineLayout layout;
+	vk::ShaderModule shaderModule;
+	std::vector<vk::DescriptorSetLayout> cbuffer_set_layout;
+	std::vector<std::type_index> uniformBlockTypes;
+	uint32_t textures_first_set = 0;
+	vk::DescriptorSetLayout resource_set_layout;
+	std::vector<vk::Sampler> samplers;
+	std::vector<gfx_api::texture_input> sampled;
+	std::vector<gfx_api::storage_image_input> storage_images;
+	std::vector<gfx_api::storage_buffer_input> storage_buffers;
+	std::vector<gfx_api::abstract_texture*> boundSampled;
+	std::vector<gfx_api::abstract_texture*> boundStorageImages;
+	std::vector<gfx_api::buffer*> boundStorageBuffers;
+	// Bound resources changed since the descriptor set was last written (in dispatch_compute).
+	bool resourcesDirty = true;
+
+	VkComputePSO(vk::Device dev,
+		const vk::PhysicalDeviceLimits& limits,
+		const gfx_api::compute_pipeline_create_info& createInfo,
+		const WZ_vk::DispatchLoaderDynamic& vkDynLoader,
+		const VkRoot& root);
+	~VkComputePSO();
+
+	void bind_sampled_textures(const std::vector<gfx_api::texture_input>& descs, const std::vector<gfx_api::abstract_texture*>& textures) override;
+	void bind_storage_images(const std::vector<gfx_api::storage_image_input>& descs, const std::vector<gfx_api::abstract_texture*>& textures) override;
+	void bind_storage_buffers(const std::vector<gfx_api::storage_buffer_input>& descs, const std::vector<gfx_api::buffer*>& buffers) override;
+	void resetBindings();
+	bool flushResourceSet();
+
+	VkComputePSO(const VkComputePSO&) = delete;
+	VkComputePSO& operator=(const VkComputePSO&) = delete;
+};
+
+struct VkComputePSOId final : public gfx_api::compute_pipeline_state_object
+{
+	VkRoot* root = nullptr;
+	size_t psoID = 0;
+
+	VkComputePSOId(VkRoot& root, size_t psoID, bool isBroken);
+	~VkComputePSOId() override;
+
+	VkComputePSO* current() const;
+
+	void bind_sampled_textures(const std::vector<gfx_api::texture_input>& descs, const std::vector<gfx_api::abstract_texture*>& textures) override;
+	void bind_storage_images(const std::vector<gfx_api::storage_image_input>& descs, const std::vector<gfx_api::abstract_texture*>& textures) override;
+	void bind_storage_buffers(const std::vector<gfx_api::storage_buffer_input>& descs, const std::vector<gfx_api::buffer*>& buffers) override;
+
+	VkComputePSOId(const VkComputePSOId&) = delete;
+	VkComputePSOId& operator=(const VkComputePSOId&) = delete;
 };
 
 struct VkBuf final : public gfx_api::buffer
@@ -614,6 +685,7 @@ struct VkDepthMapImage final : public gfx_api::abstract_texture
 
 	virtual void bind() override;
 	virtual bool isArray() const override;
+	virtual bool isDepthFormat() const override { return true; }
 	virtual size_t backend_internal_value() const override;
 
 	void destroy(vk::Device dev, const VmaAllocator& allocator, const WZ_vk::DispatchLoaderDynamic& vkDynLoader);
@@ -622,7 +694,7 @@ struct VkDepthMapImage final : public gfx_api::abstract_texture
 	VkDepthMapImage& operator=( const VkDepthMapImage& ) = delete; // non copyable
 };
 
-struct VkRenderedImage final : public gfx_api::abstract_texture
+struct VkRenderedImage final : public gfx_api::texture
 {
 	vk::Device dev;
 //	WZ_vk::UniqueImage object;
@@ -639,13 +711,18 @@ struct VkRenderedImage final : public gfx_api::abstract_texture
 	std::string debugName;
 #endif
 
-	VkRenderedImage(const VkRoot& root, size_t width, size_t height, vk::Format imageFormat, const std::string& filename);
+	VkRenderedImage(const VkRoot& root, size_t width, size_t height, vk::Format imageFormat, const std::string& filename, vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment);
 
 	virtual ~VkRenderedImage() override;
 
 	virtual void bind() override;
 	virtual bool isArray() const override;
+	virtual bool isDepthFormat() const override;
 	virtual size_t backend_internal_value() const override;
+	virtual bool upload(const size_t& mip_level, const iV_BaseImage& image) override;
+	virtual bool upload_sub(const size_t& mip_level, const size_t& offset_x, const size_t& offset_y, const iV_BaseImage& image) override;
+	virtual unsigned id() override;
+	virtual gfx_api::texture2dDimensions get_dimensions() const override;
 
 	void destroy(vk::Device dev, const VmaAllocator& allocator, const WZ_vk::DispatchLoaderDynamic& vkDynLoader);
 
@@ -673,6 +750,7 @@ struct VkAttachmentImage final : public gfx_api::abstract_texture
 	virtual ~VkAttachmentImage() override;
 	virtual void bind() override;
 	virtual bool isArray() const override { return false; }
+	virtual bool isDepthFormat() const override;
 	virtual size_t backend_internal_value() const override;
 };
 
@@ -700,6 +778,7 @@ struct VkSwapchainDepthSurface final : public gfx_api::abstract_texture
 	virtual ~VkSwapchainDepthSurface() override;
 	virtual void bind() override;
 	virtual bool isArray() const override { return false; }
+	virtual bool isDepthFormat() const override { return true; }
 	virtual 	size_t backend_internal_value() const override;
 };
 
@@ -738,6 +817,7 @@ struct VkSurfaceGpu
 
 struct VkRoot final : gfx_api::context
 {
+	friend struct VkComputePSO;
 	std::unique_ptr<gfx_api::backend_Vulkan_Impl> backend_impl;
 	VkhInfo debugInfo;
 	gfx_api::context::swap_interval_mode swapMode = gfx_api::context::swap_interval_mode::vsync;
@@ -826,6 +906,22 @@ struct VkRoot final : gfx_api::context
 	float gpuTimestampPeriod = 0.f;
 	uint64_t gpuTimestampMask = ~uint64_t(0);
 
+	// GPU pass timing (setGpuPassTimingEnabled): a ring of frames, each a begin / end timestamp pair per pass
+	static constexpr size_t GPU_PASS_TIMING_SLOTS = 8;
+	struct GpuPassTimingSlot
+	{
+		std::vector<std::string> names; // (pass i: queries 2i and 2i + 1 of the slot's range)
+		size_t frameNum = 0;
+		bool passOpen = false;
+		bool inFlight = false;
+	};
+	vk::QueryPool gpuPassTimingQueryPool;
+	std::array<GpuPassTimingSlot, GPU_PASS_TIMING_SLOTS> gpuPassTimingSlots;
+	size_t gpuPassTimingWriteIdx = 0;
+	size_t gpuPassTimingReadIdx = 0;
+	bool gpuPassTimingFrameOpen = false;    // this frame's slot is reset and being written
+	bool gpuPassTimingFrameSkipped = false; // the ring is full: this frame is not timed
+
 	// default textures
 	VkTexture* pDefaultTexture = nullptr;
 	VkTextureArray* pDefaultArrayTexture = nullptr;
@@ -858,6 +954,18 @@ struct VkRoot final : gfx_api::context
 	std::vector<BuiltPipelineRegistry> createdPipelines;
 	VkPSO* currentPSO = nullptr;
 
+	struct ComputePipelineRegistry
+	{
+		std::shared_ptr<gfx_api::compute_pipeline_create_info> createInfo;
+		VkComputePSO* pso = nullptr;
+	};
+	std::vector<ComputePipelineRegistry> createdComputePipelines;
+	// Queues a compute pipeline for deletion and forgets it if it is the current one.
+	void retireComputePSO(VkComputePSO* pso);
+	friend struct VkComputePSOId;
+	VkComputePSO* currentComputePSO = nullptr;
+	bool graphicsQueueSupportsCompute = false;
+
 	bool validationLayer = false;
 	bool debugCallbacksEnabled = true;
 	bool debugUtilsExtEnabled = false;
@@ -870,6 +978,12 @@ struct VkRoot final : gfx_api::context
 
 	bool frameHasDrawCommands = false;
 	bool hasActivePass = false;
+	/// Between beginPipelinePrewarm and endPipelinePrewarm, currentRenderPassId is the prewarmed pass's
+	/// (no pass is recording)
+	bool prewarmingPipelines = false;
+	/// Points at `CompiledPass::desc` for the pass `executeCompiledRenderGraph` is recording. Cleared in `endPass`.
+	const gfx_api::RenderPassDesc* _activePassDesc = nullptr;
+	const gfx_api::RenderPassDesc* activePassDesc() const override { return hasActivePass ? _activePassDesc : nullptr; }
 	const size_t maxErrorHandlingDepth = 10;
 	std::vector<vk::Result> errorHandlingDepth;
 
@@ -882,6 +996,11 @@ public:
 	~VkRoot();
 
 	virtual gfx_api::pipeline_state_object * build_pipeline(gfx_api::pipeline_state_object *existing_pso, const gfx_api::pipeline_create_info& createInfo) override;
+	virtual gfx_api::pipeline_state_object* build_compute_pipeline(gfx_api::pipeline_state_object* existing, const gfx_api::compute_pipeline_create_info& info) override;
+	virtual void bind_compute_pipeline(gfx_api::pipeline_state_object* pso) override;
+	virtual void dispatch_compute(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ) override;
+	virtual gfx_api::texture* create_storage_texture(size_t width, size_t height, gfx_api::pixel_format format, const std::string& debugName) override;
+	virtual bool supportsComputeShaders() const override { return graphicsQueueSupportsCompute; }
 
 	virtual void draw(const std::size_t& offset, const std::size_t& count, const gfx_api::primitive_type&) override;
 	virtual void draw_elements(const std::size_t& offset, const std::size_t& count, const gfx_api::primitive_type&, const gfx_api::index_type&) override;
@@ -940,14 +1059,48 @@ private:
 		void onChanged() override;
 	};
 
-	// Presentation timing (VK_GOOGLE_display_timing)
-	bool hasDisplayTiming = false;
-	uint64_t presentIdCounter = 0;          ///< ids handed to the presentation engine (low 32 bits)
+	// Presentation timing: VK_EXT_present_timing where the device, surface and swapchain support it,
+	// otherwise VK_GOOGLE_display_timing, otherwise none (the frame pacer then uses measured times only)
+	enum class PresentTimingMode { None, PresentTimingEXT, DisplayTimingGOOGLE };
+	PresentTimingMode presentTimingMode = PresentTimingMode::None; ///< for the current swapchain
+	bool hasDisplayTiming = false;          ///< VK_GOOGLE_display_timing enabled on the device
+	uint64_t presentIdCounter = 0;          ///< id of the most recent present (GOOGLE only sees the low 32 bits)
 	vk::SwapchainKHR refreshDurationSwapchain; ///< swapchain refreshDurationCachedNs was queried for
-	uint64_t refreshDurationCachedNs = 0;
+	uint64_t refreshDurationCachedNs = 0;      ///< refresh duration of refreshDurationSwapchain
+#if WZ_VK_PRESENT_TIMING_EXT
+	bool hasPresentTimingEXT = false;       ///< VK_EXT_present_timing enabled, with its dependencies and features
+	bool hasSurfaceCapabilities2 = false;   ///< VK_KHR_get_surface_capabilities2 enabled on the instance
+	VkPresentStageFlagsEXT presentTimingStage = 0;  ///< stage queried, the one nearest the display
+	uint64_t presentTimingDomainId = 0;     ///< time domain the results are requested in
+	uint32_t presentTimingQueueSize = 0;    ///< result slots allocated on the swapchain
+	uint32_t presentTimingOutstanding = 0;  ///< presents with a stage query whose results have not been read
+	uint64_t presentTimingPropertiesCounter = 0; ///< last timingPropertiesCounter seen
+	uint64_t refreshDurationCounter = UINT64_MAX; ///< timingPropertiesCounter at the last refresh query
+	bool refreshTimingKnown = false;        ///< the last refresh query returned the swapchain's timing (fixed or variable)
+	std::vector<gfx_api::context::PresentationTiming> presentTimingResults; ///< read but not yet handed out
+	bool queryPresentTimingSurfaceSupport(vk::SwapchainCreateFlagsKHR& flags);
+	void setupPresentTimingSwapchain();
+	void readPastPresentationTimingsEXT();
+#endif
+	void logPresentTimingMode();
 public:
+	/// Storage for the structures attachPresentTiming() chains onto a VkPresentInfoKHR
+	/// (must outlive the present)
+	struct PresentTimingChain
+	{
+		vk::PresentTimesInfoGOOGLE timesGOOGLE;
+		vk::PresentTimeGOOGLE timeGOOGLE;
+#if WZ_VK_PRESENT_TIMING_EXT
+		uint64_t presentId = 0;
+		VkPresentId2KHR presentId2 = {};
+		VkPresentTimingInfoEXT timingInfo = {};
+		VkPresentTimingsInfoEXT timingsInfo = {};
+#endif
+	};
 	/// Chain onto a VkPresentInfoKHR to tag the present for timing feedback (no-op without support)
-	void attachPresentTiming(vk::PresentInfoKHR& presentInfo, vk::PresentTimesInfoGOOGLE& timesInfo, vk::PresentTimeGOOGLE& time);
+	void attachPresentTiming(vk::PresentInfoKHR& presentInfo, PresentTimingChain& chain);
+	/// Stop using VK_EXT_present_timing (after a present failed because its result queue was full)
+	void disablePresentTimingEXT();
 private:
 
 	// GPU frame timing (a ring of timestamp query pairs, read a few frames late)
@@ -964,6 +1117,11 @@ private:
 	void writeGpuTimingBeginIfNeeded(vk::CommandBuffer cmdBuffer);
 	/// Write the frame's end timestamp before the draw command buffer ends (must be outside a render pass)
 	void writeGpuTimingEndIfOpen(vk::CommandBuffer cmdBuffer);
+	void gpuPassTimingBegin(vk::CommandBuffer cmdBuffer);
+	void gpuPassTimingEnd(vk::CommandBuffer cmdBuffer);
+	void gpuPassTimingFinishFrame();
+	void pollGpuPassTimings();
+	void destroyGpuPassTimingQueryPool();
 
 	// Performance sample (debugPerf*): GPU time of each perf point and render pass, for one frame
 	// (read, blocking, once the frontend asks for the results)
@@ -1038,6 +1196,7 @@ public:
 	virtual bool setSceneDynamicResolution(bool enabled) override;
 	virtual bool supportsGpuFrameTiming() const override;
 	virtual bool setGpuFrameTimingEnabled(bool enabled) override;
+	virtual bool setGpuPassTimingEnabled(bool enabled) override;
 	virtual bool supportsPresentationTiming() const override;
 	virtual void getPresentationTimings(std::vector<gfx_api::context::PresentationTiming>& out) override;
 	virtual uint64_t lastPresentId() const override;
@@ -1057,6 +1216,7 @@ public:
 	vk::PipelineStageFlags textureSamplingStages() const;
 	virtual size_t getDepthPassDimensions(size_t idx) override;
 	virtual gfx_api::abstract_texture* getPipelineSurface(gfx_api::PipelineSurfaceId id) override;
+	virtual uint64_t pipelineSurfaceGeneration(gfx_api::PipelineSurfaceId id) const override;
 	virtual gfx_api::PipelineSurfaceUsage pipelineSurfaceUsage(gfx_api::PipelineSurfaceId id) const override;
 	virtual const gfx_api::ResolvedSurfaceSpec& resolvedPipelineSurface(gfx_api::PipelineSurfaceId id) const override;
 	virtual bool isSceneMSAAEnabled() const override;
@@ -1070,8 +1230,12 @@ public:
 	virtual optional<std::pair<uint32_t, uint32_t>> getRenderTargetDimensions(gfx_api::abstract_texture* texture) override;
 	virtual void warmCompiledRenderGraph(std::vector<gfx_api::RenderPassDesc>& passes,
 		gfx_api::PassGraphCompileResult& compileResult) override;
+	virtual bool beginPipelinePrewarm(const gfx_api::RenderPassDesc& pass, const gfx_api::CompiledPass& compiledPass) override;
+	virtual void prewarmPipeline(gfx_api::pipeline_state_object* pso) override;
+	virtual void endPipelinePrewarm() override;
 	virtual void set_polygon_offset(const float& factor, const float& units) override;
 	virtual void set_depth_range(const float& min, const float& max) override;
+	virtual void set_ui_scissor(const optional<glm::vec4>& normalizedRect) override;
 private:
 	enum class SwapchainAcquireStatus
 	{
@@ -1111,6 +1275,7 @@ public:
 	virtual uint64_t debugGetPerfValue(PERF_POINT pp) override;
 	virtual std::map<std::string, std::string> getBackendGameInfo() override;
 	virtual const std::string& getFormattedRendererInfoString() const override;
+	virtual gfx_api::BackendInfoForDisplay getBackendInfoForDisplay() override;
 	virtual bool getScreenshot(std::function<void (std::unique_ptr<iV_Image>)> callback) override;
 	virtual void handleWindowSizeChange(unsigned int oldWidth, unsigned int oldHeight, unsigned int newWidth, unsigned int newHeight) override;
 	virtual std::pair<uint32_t, uint32_t> getDrawableDimensions() override;
@@ -1273,6 +1438,7 @@ private:
 	float _viewportMinDepth = 0.f;
 	float _viewportMaxDepth = 1.f;
 	bool _activePassTargetsSwapchain = false;
+	vk::Extent2D _activePassExtent;
 	vk::Framebuffer _activeDynamicFramebuffer;
 };
 

@@ -45,6 +45,12 @@ public:
 	}
 
 	void run(W_CONTEXT *psContext) override;
+	// Touch: a drag scrolls the list (and a flick keeps it going), a press stops it
+	WzDragAxes touchDragAxes() override;
+	bool interceptsTouchPress() override;
+	bool isTouchScrolling() const override;
+	void mouseDragged(WIDGET_KEY key, W_CONTEXT *start, W_CONTEXT *current) override;
+	void released(W_CONTEXT *psContext, WIDGET_KEY key) override;
 	size_t addItem(const std::shared_ptr<WIDGET> &widget);
 	size_t numItems() const;
 	std::shared_ptr<WIDGET> getItemAtIdx(size_t itemNum) const;
@@ -60,6 +66,8 @@ public:
 	void setDrawRowLines(bool bEnabled);
 	void setSnapOffset(bool value);
 	void setBackgroundColor(PIELIGHT const &color);
+	/// Draws the background (at the list's screen rectangle) instead of the background and border colors
+	void setBackgroundDisplay(const std::function<void (const WzRect &screenRect)> &display);
 	void setBorderColor(PIELIGHT const &color);
 	void setItemSpacing(uint32_t value);
 	uint32_t getItemSpacing() const { return itemSpacing; }
@@ -69,10 +77,35 @@ public:
 	void displayRecursive(WidgetGraphicsContext const& context) override;
 	int getScrollbarWidth() const;
 	void setScrollbarWidth(int newWidth);
+	/// Draws the scrollbar's slider instead of the default look (ScrollBarWidget::setSliderDisplay)
+	void setScrollbarDisplay(WIDGET_DISPLAY display);
 	// Optional floor (in pixels) for the scrollbar's slider handle - see
 	// ScrollBarWidget::setMinimumSliderSize. Useful for very long lists.
 	void setScrollbarMinimumSliderSize(uint32_t value);
 	void setExpandWhenScrollbarInvisible(bool expandWidth);
+	/// The scroll bar's style (ScrollBarStyle). Overlay: it takes no width from the items, and draws over their right edge
+	/// in an area scrollbarWidth wide (where the pointer widens it)
+	void setScrollbarStyle(ScrollBarStyle newStyle);
+	ScrollBarStyle getScrollbarStyle() const;
+	void setScrollbarOverlayLook(const ScrollBarOverlayLook &look);
+	/// Items cut by the list's edges draw cut there instead of not at all, fading out over these lengths (in pixels) at
+	/// the top and bottom while there is more to scroll that way (the fade grows in over the first pixels scrolled).
+	/// Turns off snapping to items (setSnapOffset)
+	void setEdgeFades(float top, float bottom);
+	/// With edge fades, fade only the items the edges cut, by no more than they're cut
+	void setEdgeFadesOnCutItems(bool value);
+	/// Come to rest on item edges: a wheel notch scrolls one item,
+	/// and after a drag, a touch scroll or setScrollPosition() the list settles on the nearest one
+	void setSettleOnItems(bool value);
+	void setAnimateScrolling(bool value);
+	/// Scrolls to `position` (animated, unless setAnimateScrolling is off)
+	void scrollToPosition(uint32_t position);
+	/// The scroll position it's at, or scrolling to
+	uint32_t targetScrollPosition() const;
+	/// Flashes the overlay scroll bar (ScrollBarWidget::flash)
+	void flashScrollbar();
+	/// Whether the content is taller than the list
+	bool isScrollable();
 	uint32_t getScrollPosition() const;
 	void setScrollPosition(uint32_t newPosition);
 	void scrollToItem(size_t itemNum);
@@ -88,8 +121,45 @@ public:
 
 protected:
 	void geometryChanged() override;
+	/// Ends a touch scroll on the release: whether there was one (then the release isn't a click)
+	bool endTouchScroll();
 
 private:
+	struct TouchSample
+	{
+		uint32_t time;
+		int y;
+	};
+	// Touch scrolling: following the finger, then flinging (px per ms), then settling on an item's edge (snapOffset)
+	bool touchDragging = false;
+	bool touchPressTaken = false;
+	uint32_t touchDragStartPosition = 0;
+	std::vector<TouchSample> touchSamples;
+	float touchPosition = 0.f;
+	float flingVelocity = 0.f;
+	uint32_t flingLastTime = 0;
+	bool settling = false;
+	float preciseWheelRemainder = 0.f;
+	uint32_t lastPreciseWheelTime = 0;
+	bool settleOnItems = false;
+	bool animateScrolling = true;
+	bool edgeFadesOnCutItems = false;
+	uint32_t lastSettledPosition = 0;
+	uint32_t settleFrom = 0;
+	uint32_t settleTo = 0;
+	uint32_t settleStart = 0;
+
+	bool touchScrollMoving() const;
+	void runTouchScroll();
+	void settleTouchScroll();
+	uint32_t nearestSnapPosition(uint32_t position);
+	/// The next item edge past `position`, down (direction > 0) or up
+	uint32_t nextSnapPosition(uint32_t position, int direction);
+	void startSettle(uint32_t to);
+	void settleIfIdle();
+	/// How much of the item across `y` (in the list's content) lies above it, and below it (0, 0 between items)
+	std::pair<uint32_t, uint32_t> itemCutAt(uint32_t y) const;
+
 	std::shared_ptr<ScrollBarWidget> scrollBar;
 	std::shared_ptr<ClipRectWidget> listView;
 	uint32_t scrollableHeight = 0;
@@ -98,10 +168,15 @@ private:
 	Padding padding = {0, 0, 0, 0};
 	PIELIGHT backgroundColor;
 	PIELIGHT borderColor;
+	std::function<void (const WzRect &)> backgroundDisplay;
 	uint32_t itemSpacing = 0;
 	int scrollbarWidth = 0;
 	bool expandWidthWhenScrollbarInvisible = true;
 	bool drawRowLines = false;
+	bool edgeFades = false;
+	float edgeFadeTop = 0.f;
+	float edgeFadeBottom = 0.f;
+	void updateEdgeFades();
 	PIELIGHT rowLinesColor;
 	size_t topVisibleItemIdx = 0;
 	std::vector<PIERECT_DrawRequest> lineDraws;

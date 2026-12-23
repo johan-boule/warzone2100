@@ -31,6 +31,7 @@
 #include "lib/ivis_opengl/ivisdef.h"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 
 #include "visibility.h"
@@ -49,7 +50,7 @@
 #include "multiplay.h"
 #include "qtscript.h"
 #include "wavecast.h"
-#include "profiling.h"
+#include "lib/framework/profiling.h"
 #include "perfcounters.h"
 #include "game_world.h"
 #include "mission.h"
@@ -727,8 +728,23 @@ static void setSeenByInstantly(BASE_OBJECT *psObj, unsigned viewer, int val /*= 
 	}
 }
 
+// The players who see everything: those with a SAT_UPLINK structure, and the local player in godMode (unless a
+// spectator). One bit per player.
+static PlayerMask allSeeingViewers()
+{
+	PlayerMask viewers = 0;
+	for (unsigned viewer = 0; viewer < MAX_PLAYERS; viewer++)
+	{
+		if (getSatUplinkExists(viewer) || (viewer == selectedPlayer && godMode && !NetPlay.players[viewer].isSpectator))
+		{
+			viewers |= static_cast<PlayerMask>(1u << viewer);
+		}
+	}
+	return viewers;
+}
+
 // Calculate which objects we should know about based on alliances and satellite view.
-static void processVisibilitySelf(BASE_OBJECT *psObj)
+static void processVisibilitySelf(BASE_OBJECT *psObj, PlayerMask allSeeing)
 {
 	if (psObj->type != OBJ_FEATURE && objSensorRange(psObj) > 0)
 	{
@@ -736,14 +752,10 @@ static void processVisibilitySelf(BASE_OBJECT *psObj)
 		setSeenBy(psObj, psObj->player, UBYTE_MAX);
 	}
 
-	// if a player has a SAT_UPLINK structure, or has godMode enabled (and is not a spectator!!),
-	// they can see everything!
-	for (unsigned viewer = 0; viewer < MAX_PLAYERS; viewer++)
+	// The all-seeing viewers, in ascending order
+	for (unsigned mask = allSeeing; mask != 0; mask &= mask - 1)
 	{
-		if (getSatUplinkExists(viewer) || (viewer == selectedPlayer && godMode && !NetPlay.players[viewer].isSpectator))
-		{
-			setSeenBy(psObj, viewer, UBYTE_MAX);
-		}
+		setSeenBy(psObj, static_cast<unsigned>(std::countr_zero(mask)), UBYTE_MAX);
 	}
 
 	psObj->flags.set(OBJECT_FLAG_TARGETED, false); // Remove any targetting locks from last update.
@@ -807,6 +819,23 @@ static void processVisibilityVision(BASE_OBJECT *psViewer)
 // Fade in/out of view. Must be called after calculation of which objects are seen.
 static void processVisibilityLevel(BASE_OBJECT *psObj, bool& addedMessage)
 {
+	// Return early when no level would change: the owner's is full already, and for every other player a droid is
+	// seen exactly as before, or anything else (which never fades) no more than before.
+	{
+		bool unchanged = psObj->player >= MAX_PLAYERS || psObj->visible[psObj->player] == UBYTE_MAX;
+		const bool isDroid = psObj->type == OBJ_DROID;
+		for (unsigned player = 0; player < MAX_PLAYERS; player++)
+		{
+			const bool keeps = isDroid ? psObj->seenThisTick[player] == psObj->visible[player]
+			                           : psObj->seenThisTick[player] <= psObj->visible[player];
+			unchanged &= keeps || player == psObj->player;
+		}
+		if (unchanged)
+		{
+			return;
+		}
+	}
+
 	// update the visibility levels
 	for (unsigned player = 0; player < MAX_PLAYERS; player++)
 	{
@@ -887,20 +916,21 @@ void processVisibility()
 	WZ_PROFILE_SCOPE(processVisibility);
 	WZ_PERF_SCOPE(T_processVisibility);
 	updateSpotters();
+	const PlayerMask allSeeing = allSeeingViewers();
 	for (int player = 0; player < MAX_PLAYERS; ++player)
 	{
 		for (BASE_OBJECT* psObj : gameWorld.objects.droids[player])
 		{
-			processVisibilitySelf(psObj);
+			processVisibilitySelf(psObj, allSeeing);
 		}
 		for (BASE_OBJECT* psObj : gameWorld.objects.structures[player])
 		{
-			processVisibilitySelf(psObj);
+			processVisibilitySelf(psObj, allSeeing);
 		}
 	}
 	for (BASE_OBJECT* psObj : gameWorld.objects.features[0])
 	{
-		processVisibilitySelf(psObj);
+		processVisibilitySelf(psObj, allSeeing);
 	}
 	for (int player = 0; player < MAX_PLAYERS; ++player)
 	{
@@ -997,7 +1027,7 @@ void	setUnderTilesVis(BASE_OBJECT *psObj, WorldMapState& mapState, UDWORD player
 }
 
 //forward declaration
-static int checkFireLine(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTarget, int weapon_slot, bool wallsBlock, bool direct);
+static int checkFireLine(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTarget, int weapon_slot, bool wallsBlock, bool direct, int minClearance = INT32_MIN);
 
 /**
  * Check whether psViewer can fire directly at psTarget.
@@ -1025,7 +1055,7 @@ bool lineOfFire(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTarget, int 
 	if (proj_Direct(psStats))
 	{
 		/** direct shots could collide with ground **/
-		return range >= distance && LINE_OF_FIRE_MINIMUM <= checkFireLine(psViewer, psTarget, weapon_slot, wallsBlock, true);
+		return range >= distance && LINE_OF_FIRE_MINIMUM <= checkFireLine(psViewer, psTarget, weapon_slot, wallsBlock, true, LINE_OF_FIRE_MINIMUM);
 	}
 	else
 	{
@@ -1098,8 +1128,11 @@ static inline void angle_check(int64_t *angletan, int positionSq, int height, in
 /**
  * Check fire line from psViewer to psTarget
  * psTarget can be any type of BASE_OBJECT (e.g. a tree).
+ * For a direct shot the result is how much of the target clears the highest obstruction, which can only fall as
+ * the walk goes on. A caller that only needs to know whether it reaches minClearance passes that: the walk stops
+ * at the first obstruction that rules it out and returns a value below it, not the exact clearance.
  */
-static int checkFireLine(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTarget, int weapon_slot, bool wallsBlock, bool direct)
+static int checkFireLine(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTarget, int weapon_slot, bool wallsBlock, bool direct, int minClearance)
 {
 	WZ_PERF_SCOPE(T_checkFireLine);
 	WZ_PERF_COUNT(C_fireLineTraces, 1);
@@ -1145,6 +1178,12 @@ static int checkFireLine(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTar
 	start = current;
 	angletan = -1000 * 65536;
 	partSq = 0;
+
+	const int dist = direct ? iSqrt(distSq) : 0;
+	const int targetHeight = direct ? establishTargetHeight(psTarget) : 0;
+	auto clearance = [&]() -> int { return targetHeight - (pos.z + (angletan * dist) / 65536 - dest.z); };
+	// A caller with no minimum (areaOfFire) walks to the end, without the check.
+	const bool stopBelowMinimum = direct && minClearance != INT32_MIN;
 	// run a manual trace along the line of fire until target is reached
 	while (partSq < distSq)
 	{
@@ -1155,6 +1194,14 @@ static int checkFireLine(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTar
 		if (partSq > 0)
 		{
 			angle_check(&angletan, partSq, map_Height(gameWorld.map, current) - pos.z, distSq, dest.z - pos.z, direct);
+			if (stopBelowMinimum)
+			{
+				const int c = clearance();
+				if (c < minClearance)
+				{
+					return c;
+				}
+			}
 		}
 
 		// intersect current tile with line of fire
@@ -1175,6 +1222,14 @@ static int checkFireLine(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTar
 			if (partSq > 0)
 			{
 				angle_check(&angletan, partSq, map_Height(gameWorld.map, halfway) - pos.z, distSq, dest.z - pos.z, direct);
+				if (stopBelowMinimum)
+				{
+					const int c = clearance();
+					if (c < minClearance)
+					{
+						return c;
+					}
+				}
 			}
 		}
 
@@ -1202,6 +1257,14 @@ static int checkFireLine(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTar
 					angle_check(&angletan, oldPartSq,
 					            psTile->psObject->pos.z + establishTargetHeight(psTile->psObject) - pos.z,
 					            distSq, dest.z - pos.z, direct);
+					if (stopBelowMinimum)
+					{
+						const int c = clearance();
+						if (c < minClearance)
+						{
+							return c;
+						}
+					}
 				}
 			}
 		}
@@ -1215,7 +1278,7 @@ static int checkFireLine(const SIMPLE_OBJECT *psViewer, const BASE_OBJECT *psTar
 	}
 	if (direct)
 	{
-		return establishTargetHeight(psTarget) - (pos.z + (angletan * iSqrt(distSq)) / 65536 - dest.z);
+		return clearance();
 	}
 	else
 	{

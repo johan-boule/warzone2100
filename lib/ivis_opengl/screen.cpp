@@ -30,6 +30,7 @@
 #include "lib/ivis_opengl/png_util.h"
 #include "lib/ivis_opengl/tex.h"
 #include "lib/ivis_opengl/textdraw.h"
+#include "lib/ivis_opengl/vectorimage.h"
 #include "lib/ivis_opengl/piestate.h"
 #include "lib/ivis_opengl/pieblitfunc.h"
 #include "lib/ivis_opengl/pieclip.h"
@@ -44,6 +45,7 @@
 #include "src/console.h"
 #include "src/levels.h"
 #include "lib/framework/wzapp.h"
+#include "lib/framework/waitlog.h"
 
 #include <time.h>
 #include <vector>
@@ -54,6 +56,8 @@
 #include <vector>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <condition_variable>
 #ifndef GLM_ENABLE_EXPERIMENTAL
 	#define GLM_ENABLE_EXPERIMENTAL
 #endif
@@ -65,6 +69,8 @@ bool wz_texture_compression = true;
 static bool		bBackDrop = false;
 static char		screendump_filename[PATH_MAX];
 static bool		screendump_required = false;
+static bool		screendump_quiet = false;
+static std::function<void (std::unique_ptr<iV_Image>)> screencapture_callback;
 
 static GFX *backdropGfx = nullptr;
 static bool backdropIsMapPreview = false;
@@ -224,11 +230,32 @@ void wzPerfEnd(PERF_POINT pp)
 	gfx_api::context::get().debugPerfEnd(pp);
 }
 
+/// The screenshots being written, which screenShutDown() waits for (they write with PhysFS)
+static std::mutex screenshotSavesMutex;
+static std::condition_variable screenshotSavesDone;
+static size_t screenshotSavesRunning = 0;
+
+static void screenshotSaveFinished()
+{
+	{
+		std::lock_guard<std::mutex> lock(screenshotSavesMutex);
+		--screenshotSavesRunning;
+	}
+	screenshotSavesDone.notify_all();
+}
+
 void screenShutDown()
 {
+	{
+		WaitLog waitLog("the screenshots being written");
+		std::unique_lock<std::mutex> lock(screenshotSavesMutex);
+		screenshotSavesDone.wait(lock, []() { return screenshotSavesRunning == 0; });
+	}
+
 	pie_ShutDown();
 	pie_TexShutDown();
 	iV_TextShutdown();
+	iV_VectorImagesShutdown();
 
 	pie_Skybox_Shutdown();
 
@@ -440,6 +467,11 @@ static void screen_RequestBackdropGeometryRefresh()
 	}
 }
 
+bool screen_IsMapPreview()
+{
+	return bBackDrop && backdropIsMapPreview;
+}
+
 void screen_updateGeometry()
 {
 	screen_RefreshBackdropGeometry();
@@ -470,11 +502,13 @@ public:
 	typedef std::function<void (const ScreenshotSaveRequest&)> onDeleteFunc;
 
 	WzString fileName;
+	bool quiet;
 	std::unique_ptr<iV_Image> image;
 	onDeleteFunc onDelete;
 
-	ScreenshotSaveRequest(const WzString & fileName, std::unique_ptr<iV_Image>&& image, const onDeleteFunc & onDelete)
+	ScreenshotSaveRequest(const WzString & fileName, bool quiet, std::unique_ptr<iV_Image>&& image, const onDeleteFunc & onDelete)
 	: fileName(fileName)
+	, quiet(quiet)
 	, image(std::move(image))
 	, onDelete(onDelete)
 	{ }
@@ -505,7 +539,7 @@ static int saveScreenshotThreadFunc(void * saveRequest)
 			}
 		);
 	}
-	else
+	else if (!pSaveRequest->quiet)
 	{
 		// display message to user about screenshot
 		// this must be dispatched back to the main thread
@@ -519,6 +553,7 @@ static int saveScreenshotThreadFunc(void * saveRequest)
 	}
 
 	delete pSaveRequest;
+	screenshotSaveFinished();
 	return 0;
 }
 
@@ -536,6 +571,18 @@ void screenDoDumpToDiskIfRequired()
 {
 //	iV_Image image = { 0, 0, 8, nullptr };
 
+	if (screencapture_callback)
+	{
+		auto callback = std::move(screencapture_callback);
+		screencapture_callback = nullptr;
+		if (!gfx_api::context::get().getScreenshot(callback))
+		{
+			debug(LOG_3D, "Failed to read the frame back");
+			callback(nullptr);
+		}
+		// NOTE: Only one read back a frame, as a backend may not take more
+		return;
+	}
 	if (!screendump_required)
 	{
 		return;
@@ -544,6 +591,8 @@ void screenDoDumpToDiskIfRequired()
 	WzString fileName = screendump_filename;
 	debug(LOG_3D, "Saving screenshot %s", fileName.toUtf8().c_str());
 	screendump_required = false;
+	const bool quiet = screendump_quiet;
+	screendump_quiet = false;
 
 	bool bSentRequest = gfx_api::context::get().getScreenshot([=](std::unique_ptr<iV_Image> image)
 	{
@@ -554,11 +603,15 @@ void screenDoDumpToDiskIfRequired()
 		}
 
 		// Dispatch encoding and saving screenshot to a background thread (since this is fairly costly)
-		snprintf(ConsoleString, sizeof(ConsoleString), "Saving screenshot %s ...", fileName.toUtf8().c_str());
-		addConsoleMessage(ConsoleString, LEFT_JUSTIFY, INFO_MESSAGE);
+		if (!quiet)
+		{
+			snprintf(ConsoleString, sizeof(ConsoleString), "Saving screenshot %s ...", fileName.toUtf8().c_str());
+			addConsoleMessage(ConsoleString, LEFT_JUSTIFY, INFO_MESSAGE);
+		}
 		ScreenshotSaveRequest * pSaveRequest =
 			new ScreenshotSaveRequest(
 				fileName,
+				quiet,
 				std::move(image),
 				[](const ScreenshotSaveRequest& request)
 				{
@@ -568,11 +621,16 @@ void screenDoDumpToDiskIfRequired()
 					}
 				}
 			);
+		{
+			std::lock_guard<std::mutex> lock(screenshotSavesMutex);
+			++screenshotSavesRunning;
+		}
 		WZ_THREAD * pSaveThread = wzThreadCreate(saveScreenshotThreadFunc, pSaveRequest);
 		if (pSaveThread == nullptr)
 		{
 			debug(LOG_ERROR, "Failed to create thread for PNG encoding");
 			delete pSaveRequest;
+			screenshotSaveFinished();
 		}
 		else
 		{
@@ -612,6 +670,22 @@ void screenDumpToDisk(const char *path, const char *level)
 		ssprintf(screendump_filename, "%swz2100-%04d%02d%02d_%02d%02d%02d-%s-%d.png", path, t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, level, ++screendump_num);
 	}
 	screendump_required = true;
+}
+
+void screenDumpToFile(const char *filename)
+{
+	sstrcpy(screendump_filename, filename);
+	screendump_required = true;
+	screendump_quiet = true;
+}
+
+void screenCaptureNextFrame(const std::function<void (std::unique_ptr<iV_Image>)> &callback)
+{
+	if (screencapture_callback)
+	{
+		screencapture_callback(nullptr);
+	}
+	screencapture_callback = callback;
 }
 
 void screen_FlipIfBackDropTransition()

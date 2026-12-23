@@ -88,10 +88,11 @@
 #include "cmddroid.h"
 #include "effectlights.h"
 #include "terrain.h"
-#include "profiling.h"
+#include "lib/framework/profiling.h"
 #include "warzoneconfig.h"
 #include "ssao.h"
 #include "ssr.h"
+#include "contact_shadows.h"
 #include "range_rings.h"
 #include "scene_effect_surfaces.h"
 #include "multistat.h"
@@ -99,11 +100,19 @@
 #include "faction.h"
 #include "wzcrashhandlingproviders.h"
 #include "shadowcascades.h"
-#include "profiling.h"
+#include "lib/framework/profiling.h"
 #include "game_world.h"
 #include "corridor_map.h"
 #include "perfcounters.h"
 #include "cameratrace.h"
+#include "hud/hudconnection.h"
+#include "hud/hud.h"
+#include "hud/hudlayout.h"
+#include "hud/hudranks.h"
+#include "hud/hudsettings.h"
+#include "hud/hudskin.h"
+#include "hud/hudstatusline.h"
+#include "hud/hudworldbars.h"
 
 
 /********************  Prototypes  ********************/
@@ -131,13 +140,14 @@ static void	drawStructureSelections();
 static void displayBlueprints(const glm::mat4 &viewMatrix, const glm::mat4 &perspectiveViewMatrix);
 static void	processSensorTarget();
 static void	processDestinationTarget();
+static void	processOrderTarget();
 static bool	eitherSelected(DROID *psDroid);
 static void	structureEffects();
 static void	addConstructionLine(DROID *psDroid, STRUCTURE *psStructure, const glm::mat4 &viewMatrix);
 static void	doConstructionLines(const glm::mat4 &viewMatrix);
 static void	drawDroidCmndNo(DROID *psDroid);
 static void	drawDroidOrder(const DROID *psDroid);
-static void	drawDroidRank(DROID *psDroid);
+static void	drawDroidRank(DROID *psDroid, bool insignia);
 static void	drawDroidSensorLock(DROID *psDroid);
 static	int	calcAverageTerrainHeight(WorldMapState& mapState, int tileX, int tileZ);
 static	float	calculateCameraHeight(float averageTerrainHeight);
@@ -211,6 +221,7 @@ static bool tileScreenVisible[VISIBLE_YTILES + 1][VISIBLE_XTILES + 1] = {false};
 /// Records the present X and Y values for the current mouse tile (in tiles)
 SDWORD mouseTileX, mouseTileY;
 Vector2i mousePos(0, 0);
+bool mouseOverTerrain = false;
 
 /// Do we want the radar to be rendered
 bool radarOnScreen = true;
@@ -280,6 +291,34 @@ bool showSAMPLES = false;
  *  default OFF, turn ON via console command 'showorders'
  */
 bool showORDERS = false;
+
+// The enemy a touch is holding on to see its health, if any
+static OBJECT_TYPE inspectHeldType = OBJ_NUM_TYPES;
+static uint32_t inspectHeldId = 0;
+static uint32_t inspectHeldPlayer = 0;
+
+void worldSetInspectHeld(const BASE_OBJECT *target)
+{
+	inspectHeldType = (target != nullptr) ? target->type : OBJ_NUM_TYPES;
+	inspectHeldId = (target != nullptr) ? target->id : 0;
+	inspectHeldPlayer = (target != nullptr) ? target->player : 0;
+}
+
+// The object whose health bar shows if it's an enemy: the one a touch holds on, or the one under the pointer while
+// the order button is held
+static BASE_OBJECT *enemyHealthTarget(BASE_OBJECT *underPointer)
+{
+	switch (inspectHeldType)
+	{
+		case OBJ_DROID:
+			return IdToDroid(gameWorld.objects, inspectHeldId, inspectHeldPlayer);
+		case OBJ_STRUCTURE:
+			return IdToStruct(inspectHeldId, inspectHeldPlayer);
+		default:
+			break;
+	}
+	return mouseDown(getRightClickOrders() ? MOUSE_LMB : MOUSE_RMB) ? underPointer : nullptr;
+}
 /**  Show the drawn/undrawn counts for droids
   * default OFF, turn ON by flipping it here
   */
@@ -325,7 +364,12 @@ static bool	bSensorTargetting = false;
 static bool	bDestTargetting = false;
 static BASE_OBJECT *psSensorObj = nullptr;
 static UDWORD	destTargetX, destTargetY;
-static UDWORD	destTileX = 0, destTileY = 0;
+static BASE_OBJECT *psOrderTargetObj = nullptr;
+static OrderTargetMarker orderTargetMarker = OrderTargetMarker::Work;
+static UDWORD	lastOrderTargetAssignation = 0;
+// The order target's model bounds on screen (x0, y0, x1, y1), for a structure or feature, and the frame they're from
+static glm::ivec4 orderTargetBox(0, 0, 0, 0);
+static UDWORD	orderTargetBoxFrame = 0;
 
 struct Blueprint
 {
@@ -411,6 +455,9 @@ static std::vector<Blueprint> blueprints;
 
 #define	TARGET_TO_SENSOR_TIME	((4*(GAME_TICKS_PER_SEC))/5)
 #define	DEST_TARGET_TIME	(GAME_TICKS_PER_SEC/4)
+#define	ATTACK_MARKER_TIME	700
+#define	WORK_MARKER_TIME	500
+#define	WORK_MARKER_CLOSE_TIME	250
 
 /// The distance the selection box will pulse
 static const float BOX_PULSE_SIZE = 30;
@@ -522,7 +569,8 @@ public:
 		// droid selection / health draw
 		// 1. box + power bars rects
 		batchedMultiRectRenderer.drawRects(0);
-		// 2. droid rank images
+		// 2. droid rank images (or the skin's insignia, drawn together after)
+		const bool insignia = currentHudSkin().drawsRankInsignia();
 		for (DROID *psDroid : droidsToDraw)
 		{
 			/* Write the droid rank out */
@@ -531,12 +579,13 @@ public:
 				&&	(psDroid->sDisplay.screenY + psDroid->sDisplay.screenR) > 0
 				&&	(psDroid->sDisplay.screenY - psDroid->sDisplay.screenR) < pie_GetVideoBufferHeight())
 			{
-				drawDroidRank(psDroid);
+				drawDroidRank(psDroid, insignia);
 				drawDroidSensorLock(psDroid);
 				drawDroidCmndNo(psDroid);
 				drawGroupNumber(psDroid);
 			}
 		}
+		hudDrawQueuedRanks();
 		// 3. weapon reload bar
 		batchedMultiRectRenderer.drawRects(1);
 
@@ -686,6 +735,22 @@ static void setScreenDispWithPerspective(SCREEN_DISP_DATA *sDisplay, const glm::
 	pie_RotateProjectWithPerspective(&zero, perspectiveViewModelMatrix, &s);
 	sDisplay->screenX = s.x;
 	sDisplay->screenY = s.y;
+
+	if (psOrderTargetObj != nullptr && sDisplay == &psOrderTargetObj->sDisplay && sDisplay->imd != nullptr)
+	{
+		// The corners of the model's bounds, for the order target marker to fit
+		const Vector3i lo = sDisplay->imd->min;
+		const Vector3i hi = sDisplay->imd->max;
+		glm::ivec4 box(INT_MAX, INT_MAX, INT_MIN, INT_MIN);
+		for (int i = 0; i < 8; ++i)
+		{
+			const Vector3i corner((i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z);
+			pie_RotateProjectWithPerspective(&corner, perspectiveViewModelMatrix, &s);
+			box = glm::ivec4(std::min(box.x, s.x), std::min(box.y, s.y), std::max(box.z, s.x), std::max(box.w, s.y));
+		}
+		orderTargetBox = box;
+		orderTargetBoxFrame = currentGameFrame;
+	}
 }
 
 void setSkyBox(const char *page, float mywind, float myscale)
@@ -971,6 +1036,19 @@ static void NetworkDisplayImage(WIDGET *psWidget, UDWORD xOffset, UDWORD yOffset
 static void setupConnectionStatusForm()
 {
 	static unsigned          prevStatusMask = 0;
+
+	hudApplyConnectionWarningsForTests();
+	if (currentHudSkin().drawsConnectionPanel())
+	{
+		if (prevStatusMask != 0)
+		{
+			widgDelete(psWScreen, NETWORK_FORM_ID);
+			prevStatusMask = 0;
+		}
+		hudUpdateConnectionPanel();
+		return;
+	}
+	hudRemoveConnectionPanel();
 
 	const int separation = 3;
 	unsigned statusMask = 0;
@@ -1563,20 +1641,11 @@ bool init3DView()
 	batchedObjectStatusRenderer.initialize();
 
 
-	if (!pScreenTriangleVBO)
-	{
-		// vertex attributes for a single triangle that covers the screen
-		gfx_api::gfxFloat screenTriangleVertices[] = {
-			-1.f, -1.f,
-			3.f, -1.f,
-			-1.f, 3.f
-		};
-		pScreenTriangleVBO = gfx_api::context::get().create_buffer_object(gfx_api::buffer::usage::vertex_buffer, gfx_api::context::buffer_storage_hint::static_draw, "screenTriangleVertices");
-		pScreenTriangleVBO->upload(sizeof(screenTriangleVertices), screenTriangleVertices);
-	}
+	display3d_ensureScreenTriangleVBO();
 
 	ssao::init();
 	ssr::init();
+	contact_shadows::init();
 	if (!range_rings::init())
 	{
 		debug(LOG_ERROR, "Failed to initialize range-ring buffers");
@@ -1619,6 +1688,7 @@ void shutdown3DView_FullReset()
 
 	ssao::shutdown();
 	ssr::shutdown();
+	contact_shadows::shutdown();
 	range_rings::shutdown();
 
 	setLightingManager(nullptr);
@@ -3222,10 +3292,10 @@ static void	drawDragBox()
 		return;
 	}
 
-	int X1 = MIN(dragBox3D.x1, mouseX());
-	int X2 = MAX(dragBox3D.x1, mouseX());
-	int Y1 = MIN(dragBox3D.y1, mouseY());
-	int Y2 = MAX(dragBox3D.y1, mouseY());
+	int X1 = MIN(dragBox3D.x1, dragBox3D.x2);
+	int X2 = MAX(dragBox3D.x1, dragBox3D.x2);
+	int Y1 = MIN(dragBox3D.y1, dragBox3D.y2);
+	int Y2 = MAX(dragBox3D.y1, dragBox3D.y2);
 
 	// draw static box
 
@@ -3421,6 +3491,12 @@ static void queueStructureHealth(STRUCTURE *psStruct, BatchedMultiRectRenderer& 
 		powerCol = WZCOL_HEALTH_LOW;
 		powerColShadow = WZCOL_HEALTH_LOW_SHADOW;
 	}
+	if (hudReadableBarsActive() && !ctrlShiftDown())
+	{
+		hudQueueReadableBar(batchedMultiRectRenderer, rectGroup, static_cast<float>(scrX - scrR), static_cast<float>(scrX - scrR + 2 * width), static_cast<float>(scrY - 1), 4.f,
+		                    static_cast<float>(health) / 100.f, psStruct->id);
+		return;
+	}
 	health = (((width * 10000) / 100) * health) / 10000;
 	health *= 2;
 	batchedMultiRectRenderer.addRectF(PIERECT_DrawRequest_f(scrX - scrR - 1, scrY - 1, scrX - scrR + 2 * width + 1, scrY + 3, WZCOL_RELOAD_BACKGROUND), rectGroup);
@@ -3446,17 +3522,12 @@ static void	drawStructureSelections()
 {
 	STRUCTURE	*psStruct;
 	BASE_OBJECT	*psClickedOn;
-	bool		bMouseOverStructure = false;
 	bool		bMouseOverOwnStructure = false;
 
 	psClickedOn = mouseTarget();
-	if (psClickedOn != nullptr && psClickedOn->type == OBJ_STRUCTURE)
+	if (psClickedOn != nullptr && psClickedOn->type == OBJ_STRUCTURE && psClickedOn->player == selectedPlayer)
 	{
-		bMouseOverStructure = true;
-		if (psClickedOn->player == selectedPlayer)
-		{
-			bMouseOverOwnStructure = true;
-		}
+		bMouseOverOwnStructure = true;
 	}
 	pie_SetFogStatus(false);
 	const bool isSpectator = bMultiPlayer && NetPlay.players[selectedPlayer].isSpectator;
@@ -3477,13 +3548,11 @@ static void	drawStructureSelections()
 
 	batchedObjectStatusRenderer.addStructureTargetingGfxToRender();
 
-	if (bMouseOverStructure && !bMouseOverOwnStructure)
+	BASE_OBJECT *psShown = enemyHealthTarget(psClickedOn);
+	if (psShown != nullptr && psShown->type == OBJ_STRUCTURE && psShown->player != selectedPlayer)
 	{
-		if (mouseDown(getRightClickOrders() ? MOUSE_LMB : MOUSE_RMB))
-		{
-			psStruct = (STRUCTURE *)psClickedOn;
-			batchedObjectStatusRenderer.addEnemyStructureHealthToRender(psStruct);
-		}
+		psStruct = (STRUCTURE *)psShown;
+		batchedObjectStatusRenderer.addEnemyStructureHealthToRender(psStruct);
 	}
 
 }
@@ -3591,9 +3660,18 @@ static void queueDroidPowerBarsRects(DROID *psDroid, bool drawBox, BatchedMultiR
 	}
 
 	/* Power bars */
-	batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(psDroid->sDisplay.screenX - psDroid->sDisplay.screenR - 1, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 2, psDroid->sDisplay.screenX + psDroid->sDisplay.screenR + 1, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 6, WZCOL_RELOAD_BACKGROUND), rectGroup);
-	batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(psDroid->sDisplay.screenX - psDroid->sDisplay.screenR, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 3, psDroid->sDisplay.screenX - psDroid->sDisplay.screenR + damage, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 4, powerCol), rectGroup);
-	batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(psDroid->sDisplay.screenX - psDroid->sDisplay.screenR, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 4, psDroid->sDisplay.screenX - psDroid->sDisplay.screenR + damage, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 5, powerColShadow), rectGroup);
+	if (hudReadableBarsActive())
+	{
+		const float x0 = static_cast<float>(psDroid->sDisplay.screenX - psDroid->sDisplay.screenR);
+		hudQueueReadableBar(batchedMultiRectRenderer, rectGroup, x0, x0 + 2 * psDroid->sDisplay.screenR, static_cast<float>(psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 2), 4.f,
+		                    static_cast<float>(psDroid->body) / static_cast<float>(std::max(1u, psDroid->originalBody)), psDroid->id);
+	}
+	else
+	{
+		batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(psDroid->sDisplay.screenX - psDroid->sDisplay.screenR - 1, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 2, psDroid->sDisplay.screenX + psDroid->sDisplay.screenR + 1, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 6, WZCOL_RELOAD_BACKGROUND), rectGroup);
+		batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(psDroid->sDisplay.screenX - psDroid->sDisplay.screenR, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 3, psDroid->sDisplay.screenX - psDroid->sDisplay.screenR + damage, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 4, powerCol), rectGroup);
+		batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(psDroid->sDisplay.screenX - psDroid->sDisplay.screenR, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 4, psDroid->sDisplay.screenX - psDroid->sDisplay.screenR + damage, psDroid->sDisplay.screenY + psDroid->sDisplay.screenR + 5, powerColShadow), rectGroup);
+	}
 	batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(
 		psDroid->sDisplay.screenX - psDroid->sDisplay.screenR - 3,
 		psDroid->sDisplay.screenY + psDroid->sDisplay.screenR,
@@ -3684,6 +3762,11 @@ static void queueDroidEnemyHealthBarsRects(DROID *psDroid, BatchedMultiRectRende
 		boxCol = WZCOL_WHITE;
 
 		/* Power bars */
+		if (hudReadableBarsActive() && !ctrlShiftDown())
+		{
+			hudQueueReadableBar(batchedMultiRectRenderer, rectGroup, static_cast<float>(scrX - scrR), static_cast<float>(scrX + scrR), static_cast<float>(scrY + scrR + 2), 4.f, mulH, psDroid->id);
+			return;
+		}
 		batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(scrX - scrR - 1, scrY + scrR + 2, scrX + scrR + 1, scrY + scrR + 6, WZCOL_RELOAD_BACKGROUND), rectGroup);
 		batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(scrX - scrR, scrY + scrR + 3, scrX - scrR + damage, scrY + scrR + 4, powerCol), rectGroup);
 		batchedMultiRectRenderer.addRect(PIERECT_DrawRequest(scrX - scrR, scrY + scrR + 4, scrX - scrR + damage, scrY + scrR + 5, powerColShadow), rectGroup);
@@ -3695,17 +3778,12 @@ static void	drawDroidSelections()
 {
 	BASE_OBJECT		*psClickedOn;
 	bool			bMouseOverDroid = false;
-	bool			bMouseOverOwnDroid = false;
 	UDWORD			index;
 
 	psClickedOn = mouseTarget();
 	if (psClickedOn != nullptr && psClickedOn->type == OBJ_DROID)
 	{
 		bMouseOverDroid = true;
-		if (psClickedOn->player == selectedPlayer && !psClickedOn->selected)
-		{
-			bMouseOverOwnDroid = true;
-		}
 	}
 	const bool isSpectator = bMultiPlayer && NetPlay.players[selectedPlayer].isSpectator;
 
@@ -3727,17 +3805,12 @@ static void	drawDroidSelections()
 
 	batchedObjectStatusRenderer.addDroidSelectionsToRender(selectedPlayer, psClickedOn, bMouseOverDroid);
 
-	/* Are we over an enemy droid */
-	if (bMouseOverDroid && !bMouseOverOwnDroid)
+	BASE_OBJECT *psShown = enemyHealthTarget(psClickedOn);
+	if (psShown != nullptr && psShown->type == OBJ_DROID && psShown->player != selectedPlayer
+		&& psShown->sDisplay.frameNumber == currentGameFrame)
 	{
-		if (mouseDown(getRightClickOrders() ? MOUSE_LMB : MOUSE_RMB))
-		{
-			if (psClickedOn->player != selectedPlayer && psClickedOn->sDisplay.frameNumber == currentGameFrame)
-			{
-				DROID *psDroid = (DROID *)psClickedOn;
-				batchedObjectStatusRenderer.addEnemyDroidHealthToRender(psDroid);
-			}
-		}
+		DROID *psDroid = (DROID *)psShown;
+		batchedObjectStatusRenderer.addEnemyDroidHealthToRender(psDroid);
 	}
 
 	for (int i = 0; i < MAX_PLAYERS; i++)
@@ -4011,7 +4084,7 @@ void calcScreenCoords(DROID *psDroid, const glm::mat4 &perspectiveViewMatrix)
 			//unless we're in multiPlayer mode!!!!
 			if (!psDroid->isTransporter() || bMultiPlayer)
 			{
-				dealWithDroidSelect(psDroid, true);
+				dealWithDroidSelect(psDroid, true, dragBox3D.modifiers);
 			}
 		}
 	}
@@ -4089,7 +4162,17 @@ void screenCoordToWorld(Vector2i screenCoord, Vector2i &worldCoord, SDWORD &tile
 static void locateMouse()
 {
 	const Vector2i pt(mouseX(), mouseY());
-	screenCoordToWorld(pt, mousePos, mouseTileX, mouseTileY);
+	SDWORD tileX = -1, tileY = -1;
+	Vector2i pos(0, 0);
+	screenCoordToWorld(pt, pos, tileX, tileY);
+	// (screenCoordToWorld() leaves the tile alone, and gives the map's corner, when no terrain is under the point)
+	mouseOverTerrain = (tileX >= 0);
+	if (mouseOverTerrain)
+	{
+		mousePos = pos;
+		mouseTileX = tileX;
+		mouseTileY = tileY;
+	}
 }
 
 /// Render the sky and surroundings
@@ -4227,6 +4310,7 @@ void display3dVisitUiObjectRefs(const UiObjectRefVisitor &visit)
 	{
 		bSensorTargetting = false;
 	}
+	visitUiObjectRef(psOrderTargetObj, visit);
 }
 
 /// Set everything up for when the player assigns the sensor target
@@ -4237,15 +4321,21 @@ void assignSensorTarget(BASE_OBJECT *psObj)
 	psSensorObj = psObj;
 }
 
+void assignOrderTarget(BASE_OBJECT *psObj, OrderTargetMarker marker)
+{
+	psOrderTargetObj = psObj;
+	orderTargetMarker = marker;
+	lastOrderTargetAssignation = realTime;
+	orderTargetBoxFrame = 0;
+}
+
 /// Set everything up for when the player selects the destination
-void	assignDestTarget()
+void assignDestTarget(Vector2i screen)
 {
 	bDestTargetting = true;
 	lastDestAssignation = realTime;
-	destTargetX = mouseX();
-	destTargetY = mouseY();
-	destTileX = mouseTileX;
-	destTileY = mouseTileY;
+	destTargetX = screen.x;
+	destTargetY = screen.y;
 }
 
 /// Draw a graphical effect after selecting a sensor target
@@ -4314,6 +4404,76 @@ static void processDestinationTarget()
 		{
 			bDestTargetting = false;
 		}
+	}
+}
+
+/// Draw the order target marker: the targeting reticle locking on to an attack's target, or brackets closing in on
+/// the object for any other order
+static void processOrderTarget()
+{
+	if (psOrderTargetObj == nullptr)
+	{
+		return;
+	}
+	const UDWORD elapsed = realTime - lastOrderTargetAssignation;
+	if (elapsed >= (orderTargetMarker == OrderTargetMarker::Attack ? ATTACK_MARKER_TIME : WORK_MARKER_TIME))
+	{
+		psOrderTargetObj = nullptr;
+		return;
+	}
+	if (psOrderTargetObj->died || psOrderTargetObj->sDisplay.frameNumber != currentGameFrame)
+	{
+		return;
+	}
+	glm::ivec4 box;
+	if (psOrderTargetObj->type == OBJ_DROID)
+	{
+		const int x = static_cast<int>(psOrderTargetObj->sDisplay.screenX);
+		const int y = static_cast<int>(psOrderTargetObj->sDisplay.screenY);
+		const int r = static_cast<int>(psOrderTargetObj->sDisplay.screenR);
+		box = glm::ivec4(x - r, y - r, x + r, y + r);
+	}
+	else if (orderTargetBoxFrame == currentGameFrame)
+	{
+		box = orderTargetBox;
+	}
+	else
+	{
+		return;
+	}
+	const bool still = hudReduceMotion();
+
+	if (orderTargetMarker == OrderTargetMarker::Attack)
+	{
+		// The frames of the targeting reticle every 100 ms: three locking on, then two alternating
+		const UDWORD step = elapsed / 100;
+		const int image = still ? IMAGE_TARGET4 : (step < 3 ? IMAGE_TARGET1 + static_cast<int>(step) : ((step & 1) ? IMAGE_TARGET4 : IMAGE_TARGET5));
+		iV_DrawImage(IntImages, image, (box.x + box.z) / 2, (box.y + box.w) / 2);
+		return;
+	}
+
+	// White brackets on a dark outline, closing in from beyond the object to just outside it
+	const float closing = still ? 0.f : 1.f - std::min(1.f, static_cast<float>(elapsed) / WORK_MARKER_CLOSE_TIME);
+	const int span = std::max(box.z - box.x, box.w - box.y);
+	const int offset = 3 + static_cast<int>(closing * static_cast<float>(std::max(span / 2, 12)));
+	const int x0 = box.x - offset;
+	const int y0 = box.y - offset;
+	const int x1 = box.z + offset;
+	const int y1 = box.w + offset;
+	const int arm = std::max(4, std::min(span / 4, 12));
+	const glm::ivec4 arms[] = {
+		glm::ivec4(x0, y0, x0 + arm, y0 + 2), glm::ivec4(x0, y0, x0 + 2, y0 + arm),
+		glm::ivec4(x1 - arm, y0, x1, y0 + 2), glm::ivec4(x1 - 2, y0, x1, y0 + arm),
+		glm::ivec4(x0, y1 - 2, x0 + arm, y1), glm::ivec4(x0, y1 - arm, x0 + 2, y1),
+		glm::ivec4(x1 - arm, y1 - 2, x1, y1), glm::ivec4(x1 - 2, y1 - arm, x1, y1),
+	};
+	for (const glm::ivec4 &a : arms)
+	{
+		pie_BoxFill(a.x - 1, a.y - 1, a.z + 1, a.w + 1, WZCOL_BLACK);
+	}
+	for (const glm::ivec4 &a : arms)
+	{
+		pie_BoxFill(a.x, a.y, a.z, a.w, WZCOL_WHITE);
 	}
 }
 
@@ -4511,8 +4671,13 @@ UDWORD  getDroidRankGraphic(const DROID *psDroid)
 /**	Will render a graphic depiction of the droid's present rank.
  * \note Assumes matrix context set and that z-buffer write is force enabled (Always).
  */
-static void	drawDroidRank(DROID *psDroid)
+static void	drawDroidRank(DROID *psDroid, bool insignia)
 {
+	if (insignia && hudQueueRank(getDroidLevel(psDroid), psDroid->sDisplay.screenX + psDroid->sDisplay.screenR + 8,
+	                             psDroid->sDisplay.screenY + psDroid->sDisplay.screenR, HudRankSize::World))
+	{
+		return;
+	}
 	UDWORD	gfxId = getDroidRankGraphic(psDroid);
 
 	/* Did we get one? - We should have... */
@@ -4821,6 +4986,11 @@ void display3d_locateMouse()
 	locateMouse();
 }
 
+void locateMouseNow()
+{
+	locateMouse();
+}
+
 void display3d_drawWorldToScreenBlit(gfx_api::abstract_texture* sourceTexture)
 {
 	drawWorldToScreenBlit(sourceTexture);
@@ -4828,6 +4998,28 @@ void display3d_drawWorldToScreenBlit(gfx_api::abstract_texture* sourceTexture)
 
 gfx_api::buffer* display3d_getScreenTriangleVBO()
 {
+	return pScreenTriangleVBO;
+}
+
+void display3d_releaseScreenTriangleVBO()
+{
+	delete pScreenTriangleVBO;
+	pScreenTriangleVBO = nullptr;
+}
+
+gfx_api::buffer* display3d_ensureScreenTriangleVBO()
+{
+	if (!pScreenTriangleVBO)
+	{
+		// vertex attributes for a single triangle that covers the screen
+		gfx_api::gfxFloat screenTriangleVertices[] = {
+			-1.f, -1.f,
+			3.f, -1.f,
+			-1.f, 3.f
+		};
+		pScreenTriangleVBO = gfx_api::context::get().create_buffer_object(gfx_api::buffer::usage::vertex_buffer, gfx_api::context::buffer_storage_hint::static_draw, "screenTriangleVertices");
+		pScreenTriangleVBO->upload(sizeof(screenTriangleVertices), screenTriangleVertices);
+	}
 	return pScreenTriangleVBO;
 }
 
@@ -4889,6 +5081,11 @@ void display3d_processSensorTarget()
 void display3d_processDestinationTarget()
 {
 	processDestinationTarget();
+}
+
+void display3d_processOrderTarget()
+{
+	processOrderTarget();
 }
 
 void display3d_recordSceneOverlays(const gfx_api::RenderPassContext&)
@@ -4995,14 +5192,25 @@ void display3d_recordSceneOverlays(const gfx_api::RenderPassContext&)
 		char buildInfo[255];
 		bool showMs = (gameTimeGetMod() < Rational(1, 4));
 		getAsciiTime(buildInfo, showMs ? graphicsTime : gameTime, showMs);
-		txtLevelName.render(RET_X + 134, 410 + E_H, WZCOL_TEXT_MEDIUM);
+		// Right of the reticule, if its band leaves room
+		const WzRect reticule = hudReticuleRect();
+		const bool room = reticule.right() <= RET_X + RET_FORMWIDTH || hudStatusZone().width() > 0;
+		const int textX = reticule.right() + 2;
+		const bool statusLine = hudStatusLineShown();
+		if (!statusLine && room)
+		{
+			currentHudSkin().drawOverlayText(txtLevelName, textX, RET_Y + 86, WZCOL_TEXT_MEDIUM);
+		}
 		const DebugInputManager& dbgInputManager = gInputManager.debugManager();
 		if (dbgInputManager.debugMappingsAllowed())
 		{
-			txtDebugStatus.render(RET_X + 134, 436 + E_H, WZCOL_TEXT_MEDIUM);
+			txtDebugStatus.render(textX, RET_Y + 112, WZCOL_TEXT_MEDIUM);
 		}
-		txtCurrentTime.setText(buildInfo, font_small);
-		txtCurrentTime.render(RET_X + 134, 422 + E_H, WZCOL_TEXT_MEDIUM);
+		if (!statusLine && room)
+		{
+			txtCurrentTime.setText(buildInfo, font_small);
+			currentHudSkin().drawOverlayText(txtCurrentTime, textX, RET_Y + 98, WZCOL_TEXT_MEDIUM);
+		}
 	}
 }
 

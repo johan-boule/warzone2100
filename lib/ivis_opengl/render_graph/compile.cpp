@@ -52,6 +52,8 @@ std::optional<ResolvedRead> resolveSingleRead(const ReadDesc& read,
 			"Pass \"%s\" read[%zu]: explicit texture is null",
 			descs[consumerIndex].debugName.c_str(), consumerIndex);
 		resolved.texture = read.texture;
+		resolved.history = read.history;
+		resolved.pipelineSurfaceId = read.history ? read.logicalSurface : read.pipelineSurfaceId;
 		break;
 	case ReadSource::PassOutput:
 		ASSERT_OR_RETURN(std::nullopt, read.producerPass != INVALID_PASS_HANDLE,
@@ -192,8 +194,16 @@ RenderPassContext::RenderPassContext(const RenderPassDesc& desc, std::vector<Res
 {
 }
 
+void RenderPassDesc::addStorageBuffer(buffer* buf)
+{
+	ASSERT(buf != nullptr, "compute storage buffer is null");
+	ASSERT(kind == PassKind::Compute, "addStorageBuffer on a graphics pass");
+	storageBuffers.push_back(ComputeBufferUse{ buf });
+}
+
 abstract_texture* RenderPassContext::getRead(size_t index) const
 {
+	ASSERT(_desc.kind == PassKind::Graphics, "getRead on a compute pass");
 	if (index >= _resolvedReads.size())
 	{
 		return nullptr;
@@ -210,6 +220,7 @@ const ResolvedRead& RenderPassContext::resolvedRead(size_t index) const
 
 abstract_texture* RenderPassContext::getWrite(size_t index) const
 {
+	ASSERT(_desc.kind == PassKind::Graphics, "getWrite on a compute pass");
 	if (index >= _desc.colorAttachments.size())
 	{
 		return nullptr;
@@ -217,11 +228,95 @@ abstract_texture* RenderPassContext::getWrite(size_t index) const
 	return _desc.colorAttachments[index].texture;
 }
 
+abstract_texture* RenderPassContext::getSampledInput(size_t index) const
+{
+	ASSERT(_desc.kind == PassKind::Compute, "getSampledInput on a graphics pass");
+	ASSERT(index < _desc.sampledInputs.size(), "Sampled input %zu is out of range", index);
+	if (index >= _desc.sampledInputs.size())
+	{
+		return nullptr;
+	}
+	return _desc.sampledInputs[index].texture;
+}
+
+abstract_texture* RenderPassContext::getStorageImage(size_t index) const
+{
+	ASSERT(_desc.kind == PassKind::Compute, "getStorageImage on a graphics pass");
+	ASSERT(index < _desc.storageImages.size(), "Storage image %zu is out of range", index);
+	if (index >= _desc.storageImages.size())
+	{
+		return nullptr;
+	}
+	return _desc.storageImages[index].texture;
+}
+
+buffer* RenderPassContext::getStorageBuffer(size_t index) const
+{
+	ASSERT(_desc.kind == PassKind::Compute, "getStorageBuffer on a graphics pass");
+	ASSERT(index < _desc.storageBuffers.size(), "Storage buffer %zu is out of range", index);
+	if (index >= _desc.storageBuffers.size())
+	{
+		return nullptr;
+	}
+	return _desc.storageBuffers[index].buf;
+}
+
 const AttachmentDesc& RenderPassContext::writeAttachment(size_t index) const
 {
 	ASSERT(index < _desc.colorAttachments.size(), "Write attachment index %zu out of range (%zu)",
 		index, _desc.colorAttachments.size());
 	return _desc.colorAttachments[index];
+}
+
+namespace
+{
+
+const PassHistoryBinding* findHistoryBinding(const RenderPassDesc& desc, PipelineSurfaceId logical)
+{
+	for (const PassHistoryBinding& binding : desc.histories)
+	{
+		if (binding.logical == logical)
+		{
+			return &binding;
+		}
+	}
+	return nullptr;
+}
+
+} // anonymous namespace
+
+HistoryAccess RenderPassContext::acquireHistory(PipelineSurfaceId logical, uint64_t configKey) const
+{
+	const PassHistoryBinding* binding = findHistoryBinding(_desc, logical);
+	ASSERT(binding != nullptr && binding->writesCurrent,
+		"acquireHistory: pass \"%s\" does not write surface %u",
+		_desc.debugName.c_str(), static_cast<unsigned>(logical));
+	if (binding == nullptr || !binding->writesCurrent)
+	{
+		return HistoryAccess(nullptr, nullptr, logical, configKey, HistoryInvalidReason::NotCommitted, 0, 0);
+	}
+	HistoryRegistry& registry = context::get().historyRegistry();
+	const HistoryState recorded = registry.state(logical);
+	HistoryInvalidReason reason = recorded.reason;
+	if (recorded.valid && !registry.configMatches(logical, configKey))
+	{
+		reason = HistoryInvalidReason::ConfigMismatch;
+	}
+	return HistoryAccess(&registry, &context::get(), logical, configKey, reason,
+		reason == HistoryInvalidReason::None ? recorded.framesAccumulated : 0u, registry.frameIndex());
+}
+
+HistoryState RenderPassContext::peekHistory(PipelineSurfaceId logical, uint64_t configKey) const
+{
+	const PassHistoryBinding* binding = findHistoryBinding(_desc, logical);
+	ASSERT(binding != nullptr && binding->readsPrevious,
+		"peekHistory: pass \"%s\" does not read surface %u",
+		_desc.debugName.c_str(), static_cast<unsigned>(logical));
+	if (binding == nullptr || !binding->readsPrevious)
+	{
+		return {};
+	}
+	return context::get().historyRegistry().state(logical, configKey);
 }
 
 } // namespace gfx_api

@@ -23,6 +23,7 @@
 #include "lib/framework/frame.h"
 #include "lib/framework/physfs_ext.h"
 #include "lib/framework/wzapp.h"
+#include "lib/framework/waitlog.h"
 #include "lib/gamelib/gtime.h"
 
 #if defined(__clang__)
@@ -48,6 +49,7 @@
 #include "netplay.h"
 
 static PHYSFS_file *replaySaveHandle = nullptr;
+static std::string replaySaveFilename;
 static PHYSFS_file *replayLoadHandle = nullptr;
 
 static const uint32_t magicReplayNumber = 0x575A7270;  // "WZrp"
@@ -120,6 +122,7 @@ static bool NETreplaySaveWritePreamble(const nlohmann::json& settings, ReplayOpt
 
 std::string NETreplaySaveStart(std::string const& subdir, ReplayOptionsHandler const &optionsHandler, int maxReplaysSaved, bool appendPlayerToFilename)
 {
+	replaySaveFilename.clear();
 	if (NETisReplay())
 	{
 		// Have already loaded and will be running a replay - don't bother saving another
@@ -163,6 +166,7 @@ std::string NETreplaySaveStart(std::string const& subdir, ReplayOptionsHandler c
 		return "";
 	}
 
+	replaySaveFilename = filename;
 	WZ_PHYSFS_SETBUFFER(replaySaveHandle, 1024 * 32)//;
 
 	PHYSFS_writeSBE32(replaySaveHandle, magicReplayNumber);
@@ -224,6 +228,11 @@ std::string NETreplaySaveStart(std::string const& subdir, ReplayOptionsHandler c
 	return filename;
 }
 
+std::string const &NETreplaySaveFilename()
+{
+	return replaySaveFilename;
+}
+
 bool NETreplaySaveStop(ReplayOptionsHandler const &optionsHandler)
 {
 	if (!replaySaveHandle)
@@ -249,12 +258,13 @@ bool NETreplaySaveStop(ReplayOptionsHandler const &optionsHandler)
 	// Wait for writing thread to finish
 	if (saveThread)
 	{
+		WaitLog waitLog("the replay writer");
 		wzThreadJoin(saveThread);
 		saveThread = nullptr;
 	}
 	else
 	{
-		// update the queued settings (ex. might have revealed player identities in a blind game)
+		// update the queued settings (ex. the names revealed at the end of a blind game)
 		optionsHandler.optionsUpdatePlayerInfo(queuedSaveSettings.at("gameOptions"));
 
 		// write the preamble
@@ -306,6 +316,49 @@ void NETreplaySaveNetMessage(NetMessage const *message, uint8_t player)
 			latestWriteBuffer.reserve(minBufferSizeToQueue);
 		}
 	}
+}
+
+bool NETreplayLoadSettingsPreamble(std::string const &filename, nlohmann::json &output)
+{
+	PHYSFS_file *handle = PHYSFS_openRead(filename.c_str());
+	if (handle == nullptr)
+	{
+		debug(LOG_WZ, "Could not open replay file %s: %s", filename.c_str(), WZ_PHYSFS_getLastError());
+		return false;
+	}
+
+	bool result = false;
+	do
+	{
+		int32_t replayNumber = 0;
+		if (!PHYSFS_readSBE32(handle, &replayNumber) || (uint32_t)replayNumber != magicReplayNumber)
+		{
+			break;
+		}
+		uint32_t dataSize = 0;
+		if (!PHYSFS_readUBE32(handle, &dataSize) || dataSize > MaxReplaySettingsJSONSize)
+		{
+			break;
+		}
+		std::string data;
+		data.resize(dataSize);
+		if (WZ_PHYSFS_readBytes(handle, &data[0], data.size()) != data.size())
+		{
+			break;
+		}
+		try
+		{
+			output = nlohmann::json::parse(data);
+			result = output.is_object();
+		}
+		catch (const std::exception &e)
+		{
+			debug(LOG_WZ, "Could not parse the settings of replay %s: %s", filename.c_str(), e.what());
+		}
+	} while (false);
+
+	PHYSFS_close(handle);
+	return result;
 }
 
 bool NETreplayLoadStart(std::string const &filename, ReplayOptionsHandler& optionsHandler, uint32_t& output_replayFormatVer)

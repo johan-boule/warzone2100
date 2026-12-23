@@ -41,8 +41,15 @@
 #include "activity.h"
 #include "modding.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <string_view>
 #include <thread>
+
+#include <nonstd/optional.hpp>
+using nonstd::optional;
+using nonstd::nullopt;
 
 /* Crash-handling providers */
 

@@ -162,8 +162,26 @@ endif()
 
 if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
 	# Check minimum Emscripten version
-	if (NOT "${EMSCRIPTEN_VERSION}" VERSION_GREATER 3.1.57)
-		message(FATAL_ERROR "Emscripten version must be at least 3.1.58")
+	if ("${EMSCRIPTEN_VERSION}" VERSION_LESS 7.0.0)
+		message(FATAL_ERROR "Emscripten version must be at least 7.0.0 (found: ${EMSCRIPTEN_VERSION})")
+	endif()
+
+	# Wasm exception handling format
+	# NOTE: The vcpkg dependencies use the format the WZ_WASM_LEGACY_EXCEPTIONS environment variable selects,
+	# so this option follows it.
+	# (Switching to the standard format also requires changing the Wasm exceptions check in shell.html.)
+	set(_wz_wasm_legacy_exceptions_default ON)
+	if(DEFINED ENV{WZ_WASM_LEGACY_EXCEPTIONS})
+		set(_wz_wasm_legacy_exceptions_default "$ENV{WZ_WASM_LEGACY_EXCEPTIONS}")
+	endif()
+	OPTION(WZ_WASM_LEGACY_EXCEPTIONS "Use the legacy Wasm exception handling format (broader browser support)" ${_wz_wasm_legacy_exceptions_default})
+	if((WZ_WASM_LEGACY_EXCEPTIONS AND NOT _wz_wasm_legacy_exceptions_default) OR (NOT WZ_WASM_LEGACY_EXCEPTIONS AND _wz_wasm_legacy_exceptions_default))
+		message(FATAL_ERROR "WZ_WASM_LEGACY_EXCEPTIONS must match the WZ_WASM_LEGACY_EXCEPTIONS environment variable (default: ON), which the vcpkg dependencies are built with. Set the environment variable instead, in a fresh build folder.")
+	endif()
+	if(WZ_WASM_LEGACY_EXCEPTIONS)
+		set(WZ_WASM_LEGACY_EXCEPTIONS_FLAG "-sWASM_LEGACY_EXCEPTIONS=1")
+	else()
+		set(WZ_WASM_LEGACY_EXCEPTIONS_FLAG "-sWASM_LEGACY_EXCEPTIONS=0")
 	endif()
 
 	# For Emscripten, we must currently get the following packages from Emscripten ports:
@@ -176,10 +194,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
 	#	- WebGL 2.0 support [LINK - see src/CMakeLists.txt]
 	#	- Fetch API [LINK - see src/CMakeLists.txt]
 
-	set(COMP_AND_LINK_FLAGS "-fwasm-exceptions")
-	if ("${EMSCRIPTEN_VERSION}" VERSION_GREATER_EQUAL 4.0.0)
-		set(COMP_AND_LINK_FLAGS "${COMP_AND_LINK_FLAGS} -sWASM_LEGACY_EXCEPTIONS")
-	endif()
+	set(COMP_AND_LINK_FLAGS "-fwasm-exceptions ${WZ_WASM_LEGACY_EXCEPTIONS_FLAG}")
 	if (WZ_EMSCRIPTEN_ENABLE_ASAN)
 		set(COMP_AND_LINK_FLAGS "${COMP_AND_LINK_FLAGS} -fsanitize=address -fsanitize-recover=address")
 	endif()
@@ -193,12 +208,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
 	# -fwasm-exceptions must be passed to linker as well
 	add_link_options(
 		"$<$<LINK_LANGUAGE:CXX,C>:-fwasm-exceptions>"
+		"$<$<LINK_LANGUAGE:CXX,C>:${WZ_WASM_LEGACY_EXCEPTIONS_FLAG}>"
 	)
-	if ("${EMSCRIPTEN_VERSION}" VERSION_GREATER_EQUAL 4.0.0)
-		add_link_options(
-			"$<$<LINK_LANGUAGE:CXX,C>:-sWASM_LEGACY_EXCEPTIONS>"
-		)
-	endif()
 	if (WZ_EMSCRIPTEN_ENABLE_ASAN)
 		add_link_options(
 			"$<$<LINK_LANGUAGE:CXX,C>:-fsanitize=address>"
@@ -862,6 +873,14 @@ CHECK_CXX_SYMBOL_EXISTS(setenv "stdlib.h" HAVE_SETENV)
 CHECK_CXX_SYMBOL_EXISTS(posix_spawn "spawn.h" HAVE_POSIX_SPAWN)
 CHECK_CXX_SYMBOL_EXISTS(posix_spawnp "spawn.h" HAVE_POSIX_SPAWNP)
 CHECK_CXX_SYMBOL_EXISTS(environ "unistd.h" HAVE_ENVIRON_DECL)
+if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+	# Newer macOS SDKs declare functions (like pipe2) that are only available on newer macOS versions.
+	# By default, clang only *warns* when they are used with an older deployment target (and weak-links them),
+	# so the check would succeed - make these availability warnings errors for the following check(s).
+	set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -Werror=unguarded-availability -Werror=unguarded-availability-new")
+endif()
+CHECK_CXX_SYMBOL_EXISTS(renameat2 "stdio.h" HAVE_RENAMEAT2)
+CHECK_CXX_SYMBOL_EXISTS(renamex_np "stdio.h" HAVE_RENAMEX_NP)
 CHECK_CXX_SOURCE_COMPILES("
 	#include <unistd.h>
 	int main(void) {
@@ -943,12 +962,36 @@ if(WZ_BUILD_MAINTHREADEXEC_TEST)
 	target_link_libraries(mainthreadexec_test PRIVATE Threads::Threads)
 endif()
 
+# Unit test for the background tasks (lib/framework/background_tasks.h), with stub threads and logging
+option(WZ_BUILD_BACKGROUND_TASKS_TEST "Build the background tasks unit test (tests/background_tasks_test.cpp)" OFF)
+if(WZ_BUILD_BACKGROUND_TASKS_TEST)
+	find_package(Threads REQUIRED)
+	add_executable(background_tasks_test "${PROJECT_SOURCE_DIR}/tests/background_tasks_test.cpp" "${PROJECT_SOURCE_DIR}/lib/framework/background_tasks.cpp")
+	target_include_directories(background_tasks_test PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/3rdparty/optional-lite/include")
+	target_link_libraries(background_tasks_test PRIVATE Threads::Threads)
+endif()
+
 # Unit test for solveDifferential2ndOrder() (lib/framework/math_ext.h)
 option(WZ_BUILD_MATH_EXT_TEST "Build the math_ext unit test (tests/math_ext_test.cpp)" OFF)
 if(WZ_BUILD_MATH_EXT_TEST)
 	add_executable(math_ext_test "${PROJECT_SOURCE_DIR}/tests/math_ext_test.cpp")
 	target_include_directories(math_ext_test PRIVATE "${PROJECT_SOURCE_DIR}")
 	target_link_libraries(math_ext_test PRIVATE framework)
+endif()
+
+# Unit test for imdGetNextLine() (lib/ivis_opengl/imdlinereader.h)
+option(WZ_BUILD_IMD_LINE_TEST "Build the PIE line reader unit test (tests/imd_line_test.cpp)" OFF)
+if(WZ_BUILD_IMD_LINE_TEST)
+	add_executable(imd_line_test "${PROJECT_SOURCE_DIR}/tests/imd_line_test.cpp")
+	target_include_directories(imd_line_test PRIVATE "${PROJECT_SOURCE_DIR}")
+	target_link_libraries(imd_line_test PRIVATE FastFloat::fast_float)
+endif()
+
+# Unit test for ImdVertexWelder (lib/ivis_opengl/imdvertexweld.h)
+option(WZ_BUILD_IMD_VERTEX_WELD_TEST "Build the PIE vertex weld unit test (tests/imd_vertex_weld_test.cpp)" OFF)
+if(WZ_BUILD_IMD_VERTEX_WELD_TEST)
+	add_executable(imd_vertex_weld_test "${PROJECT_SOURCE_DIR}/tests/imd_vertex_weld_test.cpp")
+	target_include_directories(imd_vertex_weld_test PRIVATE "${PROJECT_SOURCE_DIR}")
 endif()
 
 # Unit test for FramePacer (lib/gamelib/framepacer.h)
@@ -973,6 +1016,89 @@ if(WZ_BUILD_VIRTUAL_KEYBOARD_TEST)
 	target_include_directories(virtual_keyboard_test PRIVATE "${PROJECT_SOURCE_DIR}")
 	target_compile_definitions(virtual_keyboard_test PRIVATE "WZ_KEYBOARDS_DIR=\"${PROJECT_SOURCE_DIR}/data/base/keyboards\"")
 	target_link_libraries(virtual_keyboard_test PRIVATE framework utf8proc nlohmann_json optional-lite)
+endif()
+
+# Touch gesture recognition (lib/framework/touchgestures.cpp)
+option(WZ_BUILD_TOUCH_GESTURES_TEST "Build the touch gesture recognizer unit test (tests/touchgestures_test.cpp)" OFF)
+if(WZ_BUILD_TOUCH_GESTURES_TEST)
+	add_executable(touchgestures_test "${PROJECT_SOURCE_DIR}/tests/touchgestures_test.cpp" "${PROJECT_SOURCE_DIR}/lib/framework/touchgestures.cpp")
+	target_include_directories(touchgestures_test PRIVATE "${PROJECT_SOURCE_DIR}")
+endif()
+
+# The in-game console's history and layout (src/console_history.cpp, src/hci/ingameconsole_layout.h)
+option(WZ_BUILD_CONSOLE_TEST "Build the in-game console unit test (tests/console_test.cpp)" OFF)
+if(WZ_BUILD_CONSOLE_TEST)
+	add_executable(console_test "${PROJECT_SOURCE_DIR}/tests/console_test.cpp" "${PROJECT_SOURCE_DIR}/src/console_history.cpp")
+	target_include_directories(console_test PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src")
+	target_link_libraries(console_test PRIVATE framework utf8proc)
+endif()
+
+option(WZ_BUILD_LOBBY_RULES_TEST "Build the lobby rules unit test (tests/multilobbyrules_test.cpp)" OFF)
+if(WZ_BUILD_LOBBY_RULES_TEST)
+	add_executable(multilobbyrules_test "${PROJECT_SOURCE_DIR}/tests/multilobbyrules_test.cpp" "${PROJECT_SOURCE_DIR}/src/multilobbyrules.cpp")
+	target_include_directories(multilobbyrules_test PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src")
+	target_link_libraries(multilobbyrules_test PRIVATE framework)
+endif()
+
+# The download manager's state, retries and installing (src/downloads/downloadmanager.cpp), with a backend the test drives
+option(WZ_BUILD_DOWNLOADMANAGER_TEST "Build the download manager unit test (tests/downloadmanager_test.cpp)" OFF)
+if(WZ_BUILD_DOWNLOADMANAGER_TEST)
+	add_executable(downloadmanager_test "${PROJECT_SOURCE_DIR}/tests/downloadmanager_test.cpp" "${PROJECT_SOURCE_DIR}/src/downloads/downloadmanager.cpp" "${PROJECT_SOURCE_DIR}/src/downloads/nativefiles.cpp")
+	target_include_directories(downloadmanager_test PRIVATE "${PROJECT_SOURCE_DIR}")
+	target_link_libraries(downloadmanager_test PRIVATE framework nlohmann_json optional-lite)
+endif()
+
+option(WZ_BUILD_DISPLAYNAME_TEST "Build the display name unit test (tests/displayname_test.cpp)" OFF)
+if(WZ_BUILD_DISPLAYNAME_TEST)
+	add_executable(displayname_test "${PROJECT_SOURCE_DIR}/tests/displayname_test.cpp")
+	target_include_directories(displayname_test PRIVATE "${PROJECT_SOURCE_DIR}")
+	target_link_libraries(displayname_test PRIVATE framework utf8proc)
+endif()
+
+option(WZ_BUILD_IDENTITY_TEST "Build the hybrid identity test (tests/identity_test.cpp)" OFF)
+if(WZ_BUILD_IDENTITY_TEST)
+	add_executable(identity_test "${PROJECT_SOURCE_DIR}/tests/identity_test.cpp")
+	target_include_directories(identity_test PRIVATE "${PROJECT_SOURCE_DIR}")
+	target_link_libraries(identity_test PRIVATE framework mldsa-native)
+endif()
+
+option(WZ_BUILD_PROFILES_TEST "Build the profile file and .sta2 import test (tests/profiles_test.cpp)" OFF)
+if(WZ_BUILD_PROFILES_TEST)
+	add_executable(profiles_test "${PROJECT_SOURCE_DIR}/tests/profiles_test.cpp" "${PROJECT_SOURCE_DIR}/src/profiles.cpp")
+	target_include_directories(profiles_test PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src")
+	target_link_libraries(profiles_test PRIVATE framework nlohmann_json)
+endif()
+
+option(WZ_BUILD_SESSIONS_TEST "Build the room session test (tests/sessions_test.cpp)" OFF)
+if(WZ_BUILD_SESSIONS_TEST)
+	add_executable(sessions_test "${PROJECT_SOURCE_DIR}/tests/sessions_test.cpp" "${PROJECT_SOURCE_DIR}/lib/netplay/noisekk.cpp" "${PROJECT_SOURCE_DIR}/lib/netplay/roomcert.cpp" "${PROJECT_SOURCE_DIR}/lib/netplay/roomsession.cpp")
+	target_include_directories(sessions_test PRIVATE "${PROJECT_SOURCE_DIR}")
+	target_link_libraries(sessions_test PRIVATE framework)
+endif()
+
+option(WZ_BUILD_INSIGNIA_TEST "Build the identity mark test (tests/insignia_test.cpp)" OFF)
+if(WZ_BUILD_INSIGNIA_TEST)
+	add_executable(insignia_test "${PROJECT_SOURCE_DIR}/tests/insignia_test.cpp")
+	target_include_directories(insignia_test PRIVATE "${PROJECT_SOURCE_DIR}")
+	target_compile_definitions(insignia_test PRIVATE "INSIGNIA_VECTORS=\"${PROJECT_SOURCE_DIR}/lib/insignia/test/vectors-v1.json\"")
+	target_link_libraries(insignia_test PRIVATE insignia framework nlohmann_json)
+endif()
+
+# The map browser's data layer that needs no game state (src/stringrelevance.cpp, src/mapbrowsermodel.cpp, src/mapfavorites.cpp)
+option(WZ_BUILD_MAPBROWSER_TEST "Build the map browser data unit test (tests/mapbrowser_test.cpp)" OFF)
+if(WZ_BUILD_MAPBROWSER_TEST)
+	add_executable(mapbrowser_test "${PROJECT_SOURCE_DIR}/tests/mapbrowser_test.cpp" "${PROJECT_SOURCE_DIR}/src/stringrelevance.cpp" "${PROJECT_SOURCE_DIR}/src/mapbrowsermodel.cpp" "${PROJECT_SOURCE_DIR}/src/mapfavorites.cpp")
+	target_include_directories(mapbrowser_test PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src")
+	target_link_libraries(mapbrowser_test PRIVATE framework utf8proc nlohmann_json optional-lite wzmaplib)
+endif()
+
+# Stopping a map script with WzMap::Map::loadFromPath()'s stop check (lib/wzmaplib), with a map script in the base data
+option(WZ_BUILD_MAPSCRIPT_STOP_TEST "Build the map script stop unit test (tests/mapscript_stop_test.cpp)" OFF)
+if(WZ_BUILD_MAPSCRIPT_STOP_TEST)
+	find_package(Threads REQUIRED)
+	add_executable(mapscript_stop_test "${PROJECT_SOURCE_DIR}/tests/mapscript_stop_test.cpp")
+	target_compile_definitions(mapscript_stop_test PRIVATE "WZ_MAPS_DIR=\"${PROJECT_SOURCE_DIR}/data/mp/multiplay/maps\"")
+	target_link_libraries(mapscript_stop_test PRIVATE wzmaplib Threads::Threads)
 endif()
 
 # Install base text / info files

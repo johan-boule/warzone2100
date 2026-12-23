@@ -51,6 +51,7 @@ class StateButton;
 class ListWidget;
 class ScrollBarWidget;
 struct WIDGET_KEYSTATE;
+struct TouchTransformUpdate;
 
 /* The display function prototype */
 typedef void (*WIDGET_DISPLAY)(WIDGET *psWidget, UDWORD xOffset, UDWORD yOffset);
@@ -99,6 +100,20 @@ enum
 	WIDG_HIDDEN = 0x8000,  ///< The widget is initially hidden
 };
 
+/* The ways a touch drag may go (WIDGET::touchDragAxes, WIDGET::capturedDragAxes) */
+enum class WzDragAxes : uint8_t
+{
+	None = 0,
+	Horizontal = 1,
+	Vertical = 2,
+	Both = 3,
+};
+
+inline bool hasDragAxis(WzDragAxes axes, WzDragAxes axis)
+{
+	return (static_cast<uint8_t>(axes) & static_cast<uint8_t>(axis)) != 0;
+}
+
 // Possible states for a button or clickform.
 enum ButtonState
 {
@@ -117,6 +132,7 @@ private:
 	WzRect clipRect = {0, 0, 0, 0};
 	bool clipped = false;
 	bool allowChildDisplayIfSelfClipped = false;
+	bool drawPartiallyClipped = false;
 
 public:
 	int32_t getXOffset() const
@@ -134,6 +150,12 @@ public:
 		return allowChildDisplayIfSelfClipped;
 	}
 
+	/// Widgets draw where they are cut by the clip, not only where they fit in it (a UI clip, pie_PushUIClip, cuts them)
+	bool drawsPartiallyClipped() const
+	{
+		return drawPartiallyClipped;
+	}
+
 	bool clipContains(WzRect const& rect) const;
 
 	bool clipIntersects(WzRect const& rect, WzRect* output_intersection) const;
@@ -143,6 +165,8 @@ public:
 	WidgetGraphicsContext clippedBy(WzRect const &newRect) const;
 
 	WidgetGraphicsContext setAllowChildDisplayRecursiveIfSelfClipped(bool val) const;
+
+	WidgetGraphicsContext setDrawPartiallyClipped(bool val) const;
 };
 
 struct WidgetHelp
@@ -223,6 +247,29 @@ public:
 
 	virtual bool capturesMouseDrag(WIDGET_KEY) { return false; }
 
+	// Touch: the ways a drag that starts on a widget inside this one scrolls it. Once the finger has moved past a
+	// slop along one of them, the drag is taken over: the pressed widget gets pressCancelled(), and this one the
+	// drag (mouseDragged, then released), as if it had captured it from the start
+	virtual WzDragAxes touchDragAxes() { return WzDragAxes::None; }
+	// Touch: for a widget that captures drags, the ways it uses them. A drag the other way is taken over by an
+	// ancestor scrolling that way (a horizontal slider in a vertical list)
+	virtual WzDragAxes capturedDragAxes() const { return WzDragAxes::Both; }
+	// Touch: whether a press inside this widget goes to this widget instead (ex. to stop its own scrolling).
+	// It then gets clicked(), the drag and released()
+	virtual bool interceptsTouchPress() { return false; }
+	// Touch: whether this widget is still scrolling after a flick (the pointer's hover stays on it meanwhile)
+	virtual bool isTouchScrolling() const { return false; }
+	// Touch: whether two-finger transforms over this widget, and trackpad pinches, go to it
+	virtual bool acceptsTouchTransform() const { return false; }
+	// Touch: a transform over this widget (coordinates are screen coordinates)
+	virtual void touchTransform(const TouchTransformUpdate &) { }
+	// A press this widget got was taken over by a touch drag: no click or hold follows (by default, as when the pointer
+	// leaves it)
+	virtual void pressCancelled(WIDGET_KEY) { highlightLost(); }
+	// Whether a touch press on this widget may yet be taken over by an ancestor's touch drag
+	// (the widget may then wait for the drag to start, or the press to be released, before acting on it)
+	bool touchPressMayBeTakenOver(WIDGET_KEY key);
+
 	virtual void released(W_CONTEXT *, WIDGET_KEY = WKEY_PRIMARY) {}
 	virtual void highlight(W_CONTEXT *) {}
 	virtual void highlightLost() {}
@@ -239,6 +286,9 @@ public:
 	// while minimized or while their children are disabled, since clicks
 	// cannot reach them either
 	virtual bool allowChildGamepadCursorMagnetTargets() const { return true; }
+	// Whether a near touch (see setPassesNearTouches()) may go to this widget
+	// (buttons also take them while disabled, so their neighbors don't get them)
+	virtual bool takesNearTouches() const { return isGamepadCursorMagnetTarget(); }
 
 protected:
 	virtual void run(W_CONTEXT *) {}
@@ -401,6 +451,11 @@ public:
 	void setTransparentToMouse(bool hasMouseTransparency);
 	bool transparentToClicks() const;
 	bool transparentToMouse() const { return isTransparentToMouse; }
+	/// A touch press on this widget itself goes to the nearest child in range that takes near touches
+	/// (or to one inside a child that passes them too)
+	/// NOTE: Only for widgets that don't handle presses themselves
+	void setPassesNearTouches(bool value) { isPassingNearTouches = value; }
+	bool passesNearTouches() const { return isPassingNearTouches; }
 
 	virtual int32_t idealWidth();
 	virtual int32_t idealHeight();
@@ -453,12 +508,16 @@ public:
 	static void processMouseDragEvent(const W_CONTEXT &sContext, WIDGET_KEY wkey, WIDGET_KEYSTATE* pState, bool alsoTriggerReleased);
 
 private:
+	struct NearTouchTarget;
+	void findNearTouchTargetRecursive(const WzRect &clipRect, Vector2i touch, NearTouchTarget &best) const;
+
 	std::weak_ptr<WIDGET> parentWidget;
 	std::vector<std::shared_ptr<WIDGET>> childWidgets;
 
 	WzRect                  dim;
 	bool					isTransparentToClicks = false;
 	bool					isTransparentToMouse = false;
+	bool					isPassingNearTouches = false;
 
 	WIDGET(WIDGET const &) = delete;
 	WIDGET &operator =(WIDGET const &) = delete;

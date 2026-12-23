@@ -31,6 +31,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 bool useCrashHandlingProvider(int argc, const char * const *argv, bool& out_debugCrashHandler);
+
 bool initCrashHandlingProvider(const std::string& platformPrefDir, const std::string& defaultLogFilePath, bool debugCrashHandler);
 bool shutdownCrashHandlingProvider();
 

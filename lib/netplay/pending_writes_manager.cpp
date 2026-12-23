@@ -41,16 +41,29 @@ void PendingWritesManager::deinitialize()
 		// No-op in case of a repeated `deinitialize()` call
 		return;
 	}
+	// NOTE: The thread releases `mtx_` while polling `writableSet_`,
+	// so it must be stopped before any of its state is touched.
 	wzMutexLock(mtx_);
 	stopRequested_ = true;
-	pendingWrites_.clear();
-	writableSet_.reset();
 	wzMutexUnlock(mtx_);
 	wzSemaphorePost(sema_);  // Wake up the thread, so it can quit.
 	wzThreadJoin(thread_);
+	thread_ = nullptr;
+
+	// Connections handed over for deferred deletion by `safeDispose()` are owned by this manager.
+	// Any data still pending is dropped.
+	for (auto& pendingConnWrite : pendingWrites_)
+	{
+		if (pendingConnWrite.first->deleteLaterRequested())
+		{
+			delete pendingConnWrite.first;
+		}
+	}
+	pendingWrites_.clear();
+	writableSet_.reset();
+
 	wzMutexDestroy(mtx_);
 	wzSemaphoreDestroy(sema_);
-	thread_ = nullptr;
 	mtx_ = nullptr;
 	sema_ = nullptr;
 }
@@ -234,26 +247,44 @@ void PendingWritesManager::threadImplFunction()
 	wzMutexUnlock(mtx_);
 }
 
+void PendingWritesManager::clearPendingWrites(IClientConnection* conn)
+{
+	executeUnderLock([this, conn]
+	{
+		const auto it = pendingWrites_.find(conn);
+		if (it == pendingWrites_.end())
+		{
+			return;
+		}
+		ASSERT(!conn->deleteLaterRequested(), "clearPendingWrites() called for a connection pending deferred deletion");
+		pendingWrites_.erase(it);
+	});
+}
+
 void PendingWritesManager::safeDispose(IClientConnection* conn)
 {
 	executeUnderLock([this, conn]
 	{
+		auto connProvider = conn->connProvider_.lock();
+		ASSERT(connProvider != nullptr, "IClientConnection::connProvider_ has gone away before safeDispose!");
+
 		// Need a `const_cast` to make the `unordered_map` work with `const` key type.
 		if (pendingWrites_.count(const_cast<IClientConnection*>(conn)) != 0)
 		{
-			// Wait until the data is written, then delete the socket.
+			// Wait until the data is written, then delete the socket (on the writer thread).
+			// The connection provider must drop its references to it first.
+			if (connProvider)
+			{
+				connProvider->detachConnection(conn);
+			}
 			conn->requestDeleteLater();
 		}
 		else
 		{
 			// Notify the owning connection provider to properly dispose of the connection object.
-			if (auto connProvider = conn->connProvider_.lock())
+			if (connProvider)
 			{
 				connProvider->disposeConnection(conn);
-			}
-			else
-			{
-				ASSERT(false, "IClientConnection::connProvider_ has gone away before safeDispose!");
 			}
 			// Delete the socket and destroy the connection right away.
 			delete conn;

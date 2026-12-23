@@ -830,6 +830,17 @@ namespace wzapi
 		const int val3 = -1;
 	};
 
+	/// setObjective()'s options, as the script gives them (unchecked)
+	struct objective_options
+	{
+		optional<std::string> state;
+		optional<bool> primary;
+		optional<std::vector<int>> progress;
+		optional<std::string> marker;
+		optional<int> order;
+		optional<int> player;
+	};
+
 	struct label_or_position_values
 	{
 	private:
@@ -911,6 +922,24 @@ namespace wzapi
 		}
 	};
 
+	/// Upgrade values of every component and structure stat for every player, separate from the stats' own upgrade[]
+	/// (entry index * MAX_PLAYERS + player of each stat type's table).
+	/// Used to work out upgrade values without changing the game (replayResearchUpgradeTables).
+	struct UpgradeTables
+	{
+		std::vector<decltype(BODY_STATS::base)> body;
+		std::vector<decltype(BRAIN_STATS::base)> brain;
+		std::vector<decltype(PROPULSION_STATS::base)> propulsion;
+		std::vector<decltype(SENSOR_STATS::base)> sensor;
+		std::vector<decltype(ECM_STATS::base)> ecm;
+		std::vector<decltype(REPAIR_STATS::base)> repair;
+		std::vector<decltype(WEAPON_STATS::base)> weapon;
+		std::vector<decltype(CONSTRUCT_STATS::base)> construct;
+		std::vector<decltype(STRUCTURE_STATS::base)> structure;
+		/// Every stat's base values, for every player
+		static UpgradeTables fromBase();
+	};
+
 	class GameEntityRules
 	{
 	public:
@@ -924,6 +953,9 @@ namespace wzapi
 		using value_type = nlohmann::json;
 		value_type getPropertyValue(const wzapi::execution_context_base& context, const std::string& name) const;
 		value_type setPropertyValue(const wzapi::execution_context_base& context, const std::string& name, const value_type& newValue);
+		/// The same, on tables instead of the game's own upgrade tables
+		value_type getPropertyValue(const wzapi::execution_context_base& context, const std::string& name, const UpgradeTables& tables) const;
+		value_type setPropertyValue(const wzapi::execution_context_base& context, const std::string& name, const value_type& newValue, UpgradeTables& tables);
 	public:
 		inline NameToTypeMap::const_iterator begin() const
 		{
@@ -968,6 +1000,14 @@ namespace wzapi
 		{
 			return rules.cend();
 		}
+		inline std::vector<GameEntityRulesPair>::iterator begin()
+		{
+			return rules.begin();
+		}
+		inline std::vector<GameEntityRulesPair>::iterator end()
+		{
+			return rules.end();
+		}
 	private:
 		std::vector<GameEntityRulesPair> rules;
 		std::unordered_map<GameEntityName, size_t> lookup_table;
@@ -989,6 +1029,15 @@ namespace wzapi
 		inline GameEntityRuleContainer& operator[](const GameEntityClass& entityClass)
 		{
 			return upgrades[entityClass];
+		}
+		inline GameEntityRuleContainer* find(const GameEntityClass& entityClass)
+		{
+			auto it = upgrades.find(entityClass);
+			if (it == upgrades.end())
+			{
+				return nullptr;
+			}
+			return &(it->second);
 		}
 		inline const GameEntityRuleContainer* find(const GameEntityClass& entityClass) const
 		{
@@ -1050,6 +1099,11 @@ namespace wzapi
 	bool getRevealStatus(WZAPI_NO_PARAMS);
 	bool setRevealStatus(WZAPI_PARAMS(bool status));
 	bool autoSave(WZAPI_NO_PARAMS);
+	bool setObjective(WZAPI_PARAMS(std::string id, std::string text, optional<objective_options> options));
+	bool removeObjective(WZAPI_PARAMS(std::string id, optional<int> player));
+	bool clearObjectives(WZAPI_PARAMS(optional<int> player));
+	bool setObjectivesTitle(WZAPI_PARAMS(std::string title));
+	bool showObjectives(WZAPI_PARAMS(optional<int> player, optional<bool> reminder));
 
 	// horrible hacks follow -- do not rely on these being present!
 	no_return_value hackNetOff(WZAPI_NO_PARAMS);
@@ -1115,7 +1169,7 @@ namespace wzapi
 	bool setCommanderLimit(WZAPI_PARAMS(int player, int maxNumber));
 	bool setConstructorLimit(WZAPI_PARAMS(int player, int maxNumber));
 	bool setExperienceModifier(WZAPI_PARAMS(int player, int percent));
-	std::vector<const DROID *> enumCargo(WZAPI_PARAMS(const DROID *psDroid));
+	std::vector<const DROID *> enumCargo(WZAPI_PARAMS(game_object_identifier transporter));
 	bool isSpectator(WZAPI_PARAMS(int player));
 
 	nlohmann::json getWeaponInfo(WZAPI_PARAMS(std::string weaponName)) WZAPI_DEPRECATED;
@@ -1182,6 +1236,10 @@ namespace wzapi
 	no_return_value fireWeaponAtObj(WZAPI_PARAMS(std::string weaponName, BASE_OBJECT *psObj, optional<int> _player));
 	bool setUpgradeStats(WZAPI_BASE_PARAMS(int player, const std::string& name, int type, unsigned index, const nlohmann::json& newValue));
 	nlohmann::json getUpgradeStats(WZAPI_BASE_PARAMS(int player, const std::string& name, int type, unsigned index));
+	/// setUpgradeStats and getUpgradeStats on tables instead of the game's own upgrade tables.
+	/// Only the tables change (not game objects, visibility ranges or the sync debug log).
+	bool setUpgradeValue(UpgradeTables &tables, WZAPI_BASE_PARAMS(int player, const std::string& name, int type, unsigned index, const nlohmann::json& newValue));
+	nlohmann::json getUpgradeValue(const UpgradeTables &tables, WZAPI_BASE_PARAMS(int player, const std::string& name, int type, unsigned index));
 	bool setGameStoryLogPlayerDataValue(WZAPI_PARAMS(int player, std::string key_str, std::string value_str));
 	bool transformPlayerToSpectator(WZAPI_PARAMS(int player));
 

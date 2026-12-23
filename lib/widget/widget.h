@@ -35,6 +35,7 @@
 #include "widgbase.h"
 #include <string>
 #include <chrono>
+#include <functional>
 
 /***********************************************************************************
  *
@@ -247,6 +248,11 @@ bool isMouseOverScreenOverlayChild(int mx, int my); // global mouse coordinates 
 bool isMouseClickDownOnScreenOverlayChild();
 bool isMouseOverWheelScrollConsumingWidget(); // reflects the most recent widgRunScreen call
 bool isMouseOverSomeWidget(const std::shared_ptr<W_SCREEN> &psScreen);
+/// Whether a widget that takes pointer input is at the point (global coordinates), on an overlay screen or on
+/// psScreen (not counting its root form). The same rules as the pointer's hover, without changing it.
+bool widgPointerHitTest(const std::shared_ptr<W_SCREEN> &psScreen, int x, int y);
+/// The widget that takes pointer input at the point (global coordinates), as for widgPointerHitTest, or nullptr
+std::shared_ptr<WIDGET> widgPointerTarget(const std::shared_ptr<W_SCREEN> &psScreen, int x, int y);
 void widgScheduleTask(std::function<void ()> f);
 
 // The base screen most recently passed to widgRunScreen - i.e. the screen
@@ -369,6 +375,21 @@ enum _w_colour
 /** Set the global toop tip text colour. */
 void widgSetTipColour(PIELIGHT colour);
 
+/** How tooltips look (by default, as they always have). */
+struct WzTipStyle
+{
+	optional<iV_fonts> font;          ///< (default: the screen's tip font)
+	optional<PIELIGHT> textColor;     ///< (default: the color from widgSetTipColour)
+	int horizontalGap = 6;
+	int verticalGap = 3;
+	std::function<void (const WzRect &rect)> drawFrame;  ///< (default: the shadow box)
+};
+void widgSetTipStyle(const optional<WzTipStyle> &style);
+/** Time the pointer must rest on a widget before its tip shows (default 200 ms) */
+void widgSetTipDelay(uint32_t milliseconds);
+/** Widgets the predicate picks show no tip, ex. while something else describes them */
+void widgSetTipSuppressed(const std::function<bool (const WIDGET &widget)> &predicate);
+
 void widgSetButtonFlash(const std::shared_ptr<W_SCREEN> &psScreen, UDWORD id);
 void widgClearButtonFlash(const std::shared_ptr<W_SCREEN> &psScreen, UDWORD id);
 
@@ -415,6 +436,23 @@ bool getWidgetsStatus();
 std::weak_ptr<WIDGET> getMouseOverWidget();
 
 std::chrono::milliseconds widgGetClickHoldMS();
+
+/// Touch: a press held still on a button for `delay` (a long-press) is offered to `handler` first (ex. to show what
+/// the button is). If it takes it, the press ends there for the button, with no click and no hold
+void widgSetTouchLongPress(std::function<std::chrono::milliseconds ()> delay, std::function<bool (WIDGET &)> handler);
+
+/// A touch press that a list may still take over as a scroll only looks pressed after a moment: true while it waits
+bool widgTouchPressedLookWaits(bool pressMayBeTakenOver, const optional<std::chrono::steady_clock::time_point> &pressStart);
+
+enum class WzTouchLongPress
+{
+	NotYet,
+	Declined,
+	Taken,
+};
+/// (For buttons) For a touch press made at `since` and still held: whether it's a long-press yet, and if so whether
+/// the handler took it
+WzTouchLongPress widgOfferTouchLongPress(WIDGET &widget, std::chrono::steady_clock::time_point since);
 
 /** @} */
 

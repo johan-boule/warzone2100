@@ -23,6 +23,7 @@ layout(std140, set = 0, binding = 0) uniform cbuffer {
 	float WZ_MIP_LOAD_BIAS;
 	int bucketDimensionUsed;
 	int linearLighting;
+	vec4 contactShadowUvScaleClamp;
 	// Last because its length follows the grid dimension
 	ivec4 bucketOffsetAndSize[WZ_BUCKET_DIMENSION * WZ_BUCKET_DIMENSION];
 };
@@ -57,10 +58,4 @@ struct FragData {
 	// for Shadows
 	vec3 posModelSpace;
 	vec3 posViewSpace;
-};
-
-// non-interpolated data
-struct FragFlatData {
-	int tileNo;
-	uvec4 grounds;
 };

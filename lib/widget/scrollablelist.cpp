@@ -24,8 +24,14 @@
 #include "scrollablelist.h"
 #include "lib/framework/input.h"
 #include "lib/ivis_opengl/pieblitfunc.h"
+#include "lib/gamelib/gtime.h"
+#include <cmath>
 
 static const auto SCROLLBAR_WIDTH = 15;
+/// Pixels per wheel notch (without settleOnItems), and per notch of trackpad movement
+static const int WHEEL_NOTCH_PIXELS = 20;
+/// With settleOnItems, how long after a trackpad scroll stops the list settles on an item (ms)
+static const uint32_t PRECISE_WHEEL_SETTLE_DELAY = 120;
 
 void ScrollableListWidget::initialize()
 {
@@ -48,7 +54,344 @@ void ScrollableListWidget::geometryChanged()
 void ScrollableListWidget::run(W_CONTEXT *psContext)
 {
 	updateLayout();
-	listView->setTopOffset(snapOffset ? snappedOffset() : scrollBar->position());
+	runTouchScroll();
+	settleIfIdle();
+	// (while a touch moves it, the content follows the finger: an item crossing the edge is hidden until it settles)
+	listView->setTopOffset((snapOffset && !touchScrollMoving()) ? snappedOffset() : scrollBar->position());
+	if (scrollBar->style() == ScrollBarStyle::Overlay)
+	{
+		scrollBar->setPointerOverList(screenGeometry().contains(static_cast<int>(mouseX()), static_cast<int>(mouseY())) || touchDragging);
+	}
+	updateEdgeFades();
+}
+
+void ScrollableListWidget::updateEdgeFades()
+{
+	if (!edgeFades)
+	{
+		return;
+	}
+	const uint32_t offset = listView->getTopOffset();
+	const uint32_t maxOffset = scrollBar->visible() ? scrollBar->maxPosition() : 0;
+	UiClipFade fade;
+	fade.top = std::min(edgeFadeTop, static_cast<float>(offset));
+	fade.bottom = std::min(edgeFadeBottom, static_cast<float>(maxOffset > offset ? maxOffset - offset : 0));
+	if (edgeFadesOnCutItems)
+	{
+		// (no more than the cut item shows or hides)
+		const auto top = itemCutAt(offset);
+		fade.top = std::min(fade.top, static_cast<float>(std::min(top.first, top.second)));
+		const auto bottom = itemCutAt(offset + static_cast<uint32_t>(std::max(listView->height(), 0)));
+		fade.bottom = std::min(fade.bottom, static_cast<float>(std::min(bottom.first, bottom.second)));
+	}
+	listView->setEdgeFade(fade);
+}
+
+void ScrollableListWidget::setScrollbarStyle(ScrollBarStyle newStyle)
+{
+	if (newStyle == scrollBar->style())
+	{
+		return;
+	}
+	scrollBar->setStyle(newStyle);
+	// The overlay draws over the items (and the pointer finds it first), so it goes after them
+	detach(scrollBar);
+	if (newStyle == ScrollBarStyle::Overlay)
+	{
+		attach(scrollBar);
+	}
+	else
+	{
+		attach(scrollBar, ChildZPos::Back);
+	}
+	layoutDirty = true;
+}
+
+ScrollBarStyle ScrollableListWidget::getScrollbarStyle() const
+{
+	return scrollBar->style();
+}
+
+void ScrollableListWidget::setScrollbarOverlayLook(const ScrollBarOverlayLook &look)
+{
+	scrollBar->setOverlayLook(look);
+}
+
+void ScrollableListWidget::setEdgeFades(float top, float bottom)
+{
+	edgeFades = top > 0.f || bottom > 0.f;
+	edgeFadeTop = std::max(top, 0.f);
+	edgeFadeBottom = std::max(bottom, 0.f);
+	listView->setDrawPartialChildren(true);
+	if (!edgeFades)
+	{
+		listView->setEdgeFade(UiClipFade());
+	}
+	snapOffset = false;
+}
+
+WzDragAxes ScrollableListWidget::touchDragAxes()
+{
+	updateLayout();
+	return (scrollBar->isEnabled() && scrollBar->visible()) ? WzDragAxes::Vertical : WzDragAxes::None;
+}
+
+bool ScrollableListWidget::interceptsTouchPress()
+{
+	if (flingVelocity == 0.f && !settling)
+	{
+		return false;
+	}
+	// A press stops the scrolling where it is, and isn't a press on the item under it
+	flingVelocity = 0.f;
+	settling = false;
+	touchPressTaken = true;
+	return true;
+}
+
+void ScrollableListWidget::mouseDragged(WIDGET_KEY, W_CONTEXT *start, W_CONTEXT *current)
+{
+	if (!touchDragging)
+	{
+		touchDragging = true;
+		flingVelocity = 0.f;
+		settling = false;
+		touchDragStartPosition = scrollBar->position();
+		touchSamples.clear();
+	}
+	touchPosition = std::clamp(static_cast<float>(touchDragStartPosition) - static_cast<float>(current->my - start->my), 0.f, static_cast<float>(scrollBar->maxPosition()));
+	scrollBar->setPosition(static_cast<uint32_t>(std::lround(touchPosition)));
+	// The finger's last 100 ms, for the flick's speed
+	touchSamples.push_back({realTime, current->my});
+	while (touchSamples.size() > 2 && realTime - touchSamples.front().time > 100)
+	{
+		touchSamples.erase(touchSamples.begin());
+	}
+}
+
+void ScrollableListWidget::released(W_CONTEXT *, WIDGET_KEY)
+{
+	endTouchScroll();
+}
+
+bool ScrollableListWidget::endTouchScroll()
+{
+	const bool wasTouchScroll = touchDragging || touchPressTaken;
+	if (touchDragging)
+	{
+		float velocity = 0.f;
+		if (touchSamples.size() >= 2 && realTime - touchSamples.back().time < 60)
+		{
+			const auto elapsed = touchSamples.back().time - touchSamples.front().time;
+			if (elapsed > 0)
+			{
+				velocity = -static_cast<float>(touchSamples.back().y - touchSamples.front().y) / static_cast<float>(elapsed);
+			}
+		}
+		if (std::abs(velocity) > 0.15f)
+		{
+			flingVelocity = std::clamp(velocity, -6.f, 6.f);
+			flingLastTime = realTime;
+		}
+		else
+		{
+			settleTouchScroll();
+		}
+	}
+	else if (touchPressTaken)
+	{
+		settleTouchScroll();
+	}
+	touchDragging = false;
+	touchPressTaken = false;
+	touchSamples.clear();
+	return wasTouchScroll;
+}
+
+bool ScrollableListWidget::isTouchScrolling() const
+{
+	return touchScrollMoving();
+}
+
+bool ScrollableListWidget::touchScrollMoving() const
+{
+	return touchDragging || touchPressTaken || flingVelocity != 0.f || settling;
+}
+
+void ScrollableListWidget::runTouchScroll()
+{
+	if (flingVelocity != 0.f)
+	{
+		const float elapsed = static_cast<float>(std::min<uint32_t>(realTime - flingLastTime, 100));
+		flingLastTime = realTime;
+		const float maxPosition = static_cast<float>(scrollBar->maxPosition());
+		touchPosition += flingVelocity * elapsed;
+		flingVelocity *= std::exp(-elapsed / 325.f);
+		if (touchPosition <= 0.f || touchPosition >= maxPosition || std::abs(flingVelocity) < 0.02f)
+		{
+			touchPosition = std::clamp(touchPosition, 0.f, maxPosition);
+			flingVelocity = 0.f;
+		}
+		scrollBar->setPosition(static_cast<uint32_t>(std::lround(touchPosition)));
+		if (flingVelocity == 0.f)
+		{
+			settleTouchScroll();
+		}
+	}
+	else if (settling)
+	{
+		const float t = std::min(1.f, static_cast<float>(realTime - settleStart) / 150.f);
+		const float eased = 1.f - (1.f - t) * (1.f - t) * (1.f - t);
+		const float position = static_cast<float>(settleFrom) + (static_cast<float>(settleTo) - static_cast<float>(settleFrom)) * eased;
+		scrollBar->setPosition(static_cast<uint32_t>(std::lround(position)));
+		if (t >= 1.f)
+		{
+			settling = false;
+		}
+	}
+}
+
+/* At rest after a touch, the list settles on the nearest item edge (as it would snap) */
+void ScrollableListWidget::settleTouchScroll()
+{
+	settling = false;
+	if (!snapOffset && !settleOnItems)
+	{
+		return;
+	}
+	startSettle(nearestSnapPosition(scrollBar->position()));
+}
+
+void ScrollableListWidget::startSettle(uint32_t to)
+{
+	settleFrom = scrollBar->position();
+	settleTo = std::min(to, scrollBar->maxPosition());
+	settling = false;
+	if (settleTo == settleFrom)
+	{
+		return;
+	}
+	if (!animateScrolling)
+	{
+		scrollBar->setPosition(settleTo);
+		return;
+	}
+	settling = true;
+	settleStart = realTime;
+}
+
+void ScrollableListWidget::settleIfIdle()
+{
+	if (!settleOnItems || touchDragging || touchPressTaken || flingVelocity != 0.f || settling || scrollBar->isDragging())
+	{
+		return;
+	}
+	if (lastPreciseWheelTime != 0 && realTime - lastPreciseWheelTime < PRECISE_WHEEL_SETTLE_DELAY)
+	{
+		return;
+	}
+	const uint32_t position = scrollBar->position();
+	if (position == lastSettledPosition)
+	{
+		return;
+	}
+	lastSettledPosition = nearestSnapPosition(position);
+	startSettle(lastSettledPosition);
+}
+
+uint32_t ScrollableListWidget::nextSnapPosition(uint32_t position, int direction)
+{
+	optional<uint32_t> next;
+	for (const auto& child : listView->children())
+	{
+		if (!child->visible())
+		{
+			continue;
+		}
+		const auto childOffsets = child->getScrollSnapOffsets().value_or(std::vector<uint32_t>{0});
+		for (const auto childOffset : childOffsets)
+		{
+			const auto y = static_cast<uint32_t>(std::max(0, child->y() + static_cast<int>(childOffset)));
+			if (direction > 0 ? (y > position && (!next.has_value() || y < next.value()))
+			                  : (y < position && (!next.has_value() || y > next.value())))
+			{
+				next = y;
+			}
+		}
+	}
+	return std::min(next.value_or(direction > 0 ? scrollBar->maxPosition() : 0), scrollBar->maxPosition());
+}
+
+std::pair<uint32_t, uint32_t> ScrollableListWidget::itemCutAt(uint32_t y) const
+{
+	const auto position = static_cast<int64_t>(y);
+	for (const auto& child : listView->children())
+	{
+		if (child->visible() && position > child->y() && position < child->y() + child->height())
+		{
+			return {static_cast<uint32_t>(position - child->y()), static_cast<uint32_t>(child->y() + child->height() - position)};
+		}
+	}
+	return {0, 0};
+}
+
+void ScrollableListWidget::setEdgeFadesOnCutItems(bool value)
+{
+	edgeFadesOnCutItems = value;
+}
+
+void ScrollableListWidget::setSettleOnItems(bool value)
+{
+	settleOnItems = value;
+	lastSettledPosition = UINT32_MAX;
+}
+
+void ScrollableListWidget::setAnimateScrolling(bool value)
+{
+	animateScrolling = value;
+}
+
+void ScrollableListWidget::scrollToPosition(uint32_t position)
+{
+	updateLayout();
+	startSettle(position);
+}
+
+uint32_t ScrollableListWidget::targetScrollPosition() const
+{
+	return settling ? settleTo : scrollBar->position();
+}
+
+void ScrollableListWidget::flashScrollbar()
+{
+	scrollBar->flash();
+}
+
+bool ScrollableListWidget::isScrollable()
+{
+	updateLayout();
+	return scrollBar->visible();
+}
+
+uint32_t ScrollableListWidget::nearestSnapPosition(uint32_t position)
+{
+	uint32_t nearest = 0;
+	uint32_t nearestDistance = position;
+	for (const auto& child : listView->children())
+	{
+		const auto childOffsets = child->getScrollSnapOffsets().value_or(std::vector<uint32_t>{0});
+		for (const auto childOffset : childOffsets)
+		{
+			const auto y = static_cast<uint32_t>(std::max(0, child->y() + static_cast<int>(childOffset)));
+			const auto distance = (y > position) ? y - position : position - y;
+			if (distance < nearestDistance)
+			{
+				nearest = y;
+				nearestDistance = distance;
+			}
+		}
+	}
+	return std::min(nearest, scrollBar->maxPosition());
 }
 
 /**
@@ -144,7 +487,8 @@ void ScrollableListWidget::updateLayout()
 	layoutDirty = false;
 
 	auto listViewWidthWithoutScrollBar = calculateListViewWidth();
-	auto widthOfScrollbar = scrollBar->width();
+	// (an overlay scroll bar takes no width)
+	auto widthOfScrollbar = (scrollBar->style() == ScrollBarStyle::Overlay) ? 0 : scrollBar->width();
 	auto listViewWidthWithScrollBar = listViewWidthWithoutScrollBar;
 	if (widthOfScrollbar > padding.right)
 	{
@@ -223,7 +567,39 @@ std::shared_ptr<WIDGET> ScrollableListWidget::findMouseTargetRecursive(W_CONTEXT
 	}
 	if (!nestedScrollableHandlesWheel)
 	{
-		scrollBar->incrementPosition(-getMouseWheelSpeed().y * 20);
+		const int notches = -getMouseWheelSpeed().y;
+		if (mouseWheelIsPrecise())
+		{
+			// A trackpad
+			const float pixels = -getMouseWheelSpeedPrecise().y * WHEEL_NOTCH_PIXELS + preciseWheelRemainder;
+			const int whole = static_cast<int>(pixels);
+			preciseWheelRemainder = pixels - static_cast<float>(whole);
+			if (whole != 0 && scrollBar->isEnabled() && scrollBar->visible())
+			{
+				settling = false;
+				flingVelocity = 0.f;
+				scrollBar->incrementPosition(whole);
+				lastPreciseWheelTime = realTime;
+			}
+		}
+		else if (settleOnItems)
+		{
+			// One item per notch
+			if (notches != 0 && scrollBar->isEnabled() && scrollBar->visible())
+			{
+				uint32_t target = targetScrollPosition();
+				for (int i = 0; i < std::abs(notches); ++i)
+				{
+					target = nextSnapPosition(target, notches);
+				}
+				startSettle(target);
+				lastSettledPosition = target;
+			}
+		}
+		else
+		{
+			scrollBar->incrementPosition(notches * WHEEL_NOTCH_PIXELS);
+		}
 	}
 
 	return result;
@@ -260,6 +636,11 @@ void ScrollableListWidget::setDrawRowLines(bool bEnabled)
 	drawRowLines = bEnabled;
 }
 
+void ScrollableListWidget::setBackgroundDisplay(const std::function<void (const WzRect &screenRect)> &display)
+{
+	backgroundDisplay = display;
+}
+
 void ScrollableListWidget::setBackgroundColor(PIELIGHT const &color)
 {
 	backgroundColor = color;
@@ -289,6 +670,12 @@ void ScrollableListWidget::display(int xOffset, int yOffset)
 {
 	int x0 = x() + xOffset;
 	int y0 = y() + yOffset;
+
+	if (backgroundDisplay)
+	{
+		backgroundDisplay(WzRect(x0, y0, width(), height()));
+		return;
+	}
 
 	if (!backgroundColor.isTransparent())
 	{
@@ -346,6 +733,11 @@ void ScrollableListWidget::displayRecursive(WidgetGraphicsContext const& context
 	}
 
 	pie_DrawMultiRect(lineDraws);
+}
+
+void ScrollableListWidget::setScrollbarDisplay(WIDGET_DISPLAY display)
+{
+	scrollBar->setSliderDisplay(display);
 }
 
 int ScrollableListWidget::getScrollbarWidth() const
@@ -518,7 +910,7 @@ void ClickableScrollableList::clicked(W_CONTEXT *, WIDGET_KEY)
 
 void ClickableScrollableList::released(W_CONTEXT *, WIDGET_KEY)
 {
-	bool wasFullClick = mouseDownOnList;
+	bool wasFullClick = mouseDownOnList && !endTouchScroll();
 	mouseDownOnList = false;
 	if (wasFullClick)
 	{

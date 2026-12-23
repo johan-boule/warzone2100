@@ -94,6 +94,12 @@ DROID *reallyBuildDroid(GameWorld& world, const DROID_TEMPLATE *pTemplate, Posit
 /* Set the asBits in a DROID structure given it's template. */
 void droidSetBits(const DROID_TEMPLATE *pTemplate, DROID *psDroid);
 
+/// For a cold load whose research upgrades were recomputed with changed data.
+/// Sets the droid's maximum hitpoints (and those of its transporter cargo) to what the upgrade tables give,
+/// keeping the same fraction of hitpoints, without research's +1 (a pending research body upgrade is dropped).
+/// Returns the number of droids changed.
+unsigned droidRescaleBodyToUpgrades(DROID *psDroid);
+
 /* Calculate the weight of a droid from it's template */
 UDWORD calcDroidWeight(const DROID_TEMPLATE *psTemplate);
 
@@ -362,10 +368,16 @@ static inline void _setDroidTarget(DROID *psDroid, BASE_OBJECT *psNewTarget, int
 #endif
 }
 
+void gridNoteTargeting(const BASE_OBJECT *psObj);  // mapgrid.h
+
 #define setDroidActionTarget(_psDroid, _psNewTarget, _idx) _setDroidActionTarget(_psDroid, _psNewTarget, _idx, __LINE__, __FUNCTION__)
 static inline void _setDroidActionTarget(DROID *psDroid, BASE_OBJECT *psNewTarget, UWORD idx, int line, const char *func)
 {
 	psDroid->psActionTarget[idx] = psNewTarget;
+	if (idx == 0 && psNewTarget != nullptr)
+	{
+		gridNoteTargeting(psDroid);
+	}
 	ASSERT(psNewTarget == nullptr || !psNewTarget->died || (psNewTarget->died == NOT_CURRENT_LIST && psDroid->died == NOT_CURRENT_LIST),
 	       "setDroidActionTarget: Set dead target");
 #ifdef DEBUG

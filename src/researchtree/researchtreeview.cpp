@@ -44,10 +44,17 @@
 #include "../structure.h"
 #include "../researchlogviewer.h"
 #include "../console.h"
+#include "../hud/hudskin.h"
+#include "../hud/hudwindow.h"
+
+#include <cmath>
 
 static constexpr int TOP_ROW_HEIGHT = 20;
 static constexpr int TOP_ROW_GAP = 4;
 static constexpr int TOOLBAR_PAD = 8;
+// In the HUD skin's window: the HUD's control height
+static constexpr int HUD_TOP_ROW_HEIGHT = 24;
+static constexpr int HUD_TOOLBAR_PAD = 10;
 // Equivalent to the band the in-game options browser puts behind its form switcher
 static const PIELIGHT TOOLBAR_FILL = pal_RGBA(10, 10, 59, 255);
 // Slightly brighter than the canvas - a traced path's heading belonging to the tree (instead of the window around it)
@@ -141,6 +148,11 @@ public:
 		const float y1 = y0 + static_cast<float>(height());
 
 		const bool over = (getState() & WBUT_HIGHLIGHT) != 0;
+		if (hudWindowSkinned())
+		{
+			displayHud(x0, y0, x1, y1, over);
+			return;
+		}
 		const PIELIGHT fill = m_lab.idle ? pal_Colour(58, 46, 20) : pal_Colour(30, 30, 30);
 		const PIELIGHT edge = m_lab.idle ? pal_Colour(210, 170, 70) : (over ? WZCOL_TEXT_BRIGHT : borderColor());
 		pie_DrawRoundedBox(x0, y0, x1, y1, fill, 3.f, edge, 1.f);
@@ -149,21 +161,8 @@ public:
 			: (over ? WZCOL_TEXT_BRIGHT : WZCOL_FORM_TEXT);
 		const float textY = y0 + (static_cast<float>(height()) - m_text.lineSize()) / 2.f
 			- static_cast<float>(m_text.aboveBase());
-		const int room = width() - 10;
-		if (m_text.width() <= room)
-		{
-			m_text.render(x0 + 5.f, textY, textColor);
-		}
-		else
-		{
-			const int shown = room - iV_GetEllipsisWidth(font_small) - 2;
-			if (shown > 0)
-			{
-				m_text.renderClipped(Vector2f(x0 + 5.f, textY), textColor,
-				                     WzRect(static_cast<int>(x0) + 5, static_cast<int>(y0), shown, height()), shown);
-				iV_DrawEllipsis(font_small, Vector2f(x0 + 5.f + static_cast<float>(shown) + 2.f, textY), textColor);
-			}
-		}
+		m_text.setText(m_text.getText(), m_text.getFontID(), std::max(1, width() - 10));
+		m_text.render(x0 + 5.f, textY, textColor);
 
 		if (!m_lab.idle && m_lab.currentPercent > 0)
 		{
@@ -174,6 +173,31 @@ public:
 	}
 
 private:
+	void displayHud(float x0, float y0, float x1, float y1, bool over)
+	{
+		HudSkin &skin = currentHudSkin();
+		const WzRect rect(static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1 - x0), static_cast<int>(y1 - y0));
+		PIELIGHT textColor = skin.colors().textPrimary;
+		if (m_lab.idle)
+		{
+			skin.drawChip(rect, HudTone::Warn, over);
+			textColor = over ? skin.colors().textPrimary : skin.toneColor(HudTone::Warn);
+		}
+		else if (auto headerText = skin.drawHeaderButton(rect, over, false))
+		{
+			textColor = *headerText;
+		}
+		const float textY = std::round(y0 + (static_cast<float>(height()) - m_text.lineSize()) / 2.f
+			- static_cast<float>(m_text.aboveBase()));
+		m_text.setText(m_text.getText(), m_text.getFontID(), std::max(1, width() - 16));
+		m_text.render(x0 + 8.f, textY, textColor);
+		if (!m_lab.idle && m_lab.currentPercent > 0)
+		{
+			skin.drawProgress(WzRect(rect.x() + 4, rect.bottom() - 4, rect.width() - 8, 2),
+			                  static_cast<float>(m_lab.currentPercent) / 100.f, HudProgressKind::Research);
+		}
+	}
+
 	ResearchLabOption m_lab;
 	bool m_over = false;
 	WzString m_shown;
@@ -357,12 +381,12 @@ public:
 		float at = y0 + 4.f;
 		m_headingText.render(x0 + OVERLAY_INSET, at - m_headingText.aboveBase(), WZCOL_FORM_TEXT);
 		at += static_cast<float>(m_headingText.lineSize());
-		m_subjectText.renderClipped(Vector2f(x0 + OVERLAY_INSET, at - m_subjectText.aboveBase()), WZCOL_TEXT_BRIGHT,
-		                            WzRect(static_cast<int>(x0) + OVERLAY_INSET, static_cast<int>(y0), room, height()), room);
+		m_subjectText.setText(m_subjectText.getText(), m_subjectText.getFontID(), room);
+		m_subjectText.render(x0 + OVERLAY_INSET, at - m_subjectText.aboveBase(), WZCOL_TEXT_BRIGHT);
 
 		at += static_cast<float>(m_subjectText.lineSize()) + 1.f;
-		m_detailText.renderClipped(Vector2f(x0 + OVERLAY_INSET, at - m_detailText.aboveBase()), WZCOL_TEXT_MEDIUM,
-		                           WzRect(static_cast<int>(x0) + OVERLAY_INSET, static_cast<int>(y0), room, height()), room);
+		m_detailText.setText(m_detailText.getText(), m_detailText.getFontID(), room);
+		m_detailText.render(x0 + OVERLAY_INSET, at - m_detailText.aboveBase(), WZCOL_TEXT_MEDIUM);
 	}
 
 private:
@@ -447,21 +471,8 @@ public:
 			const float hintBase = static_cast<float>(hintTop) + static_cast<float>(LEGEND_ROW_HEIGHT) / 2.f
 				- static_cast<float>(m_hint.aboveBase()) / 2.f;
 			const float right = static_cast<float>(boxX + width() - OVERLAY_INSET);
-			if (m_hint.width() <= hintRoomForText)
-			{
-				m_hint.render(right - static_cast<float>(m_hint.width()), hintBase, legendHintColor());
-			}
-			else
-			{
-				const float left = right - static_cast<float>(hintRoomForText);
-				const int shown = hintRoomForText - iV_GetEllipsisWidth(font_small) - 2;
-				if (shown > 0)
-				{
-					m_hint.renderClipped(Vector2f(left, hintBase), legendHintColor(),
-					                     WzRect(static_cast<int>(left), hintTop, shown, LEGEND_ROW_HEIGHT), shown);
-					iV_DrawEllipsis(font_small, Vector2f(left + static_cast<float>(shown) + 2.f, hintBase), legendHintColor());
-				}
-			}
+			m_hint.setText(m_hint.getText(), m_hint.getFontID(), std::max(1, hintRoomForText));
+			m_hint.render(right - static_cast<float>(m_hint.width()), hintBase, legendHintColor());
 		}
 	}
 
@@ -486,7 +497,7 @@ private:
 		{
 			return 0;
 		}
-		return std::min(m_hint.width() + LEGEND_ITEM_GAP, usable / 2); // never more than half
+		return std::min(m_hint.fit().naturalWidth + LEGEND_ITEM_GAP, usable / 2); // never more than half
 	}
 
 	int roomIn(int forWidth)
@@ -744,7 +755,7 @@ public:
 		return row;
 	}
 
-	int32_t idealWidth() override { return m_text.width(); }
+	int32_t idealWidth() override { return m_text.fit().naturalWidth; }
 
 	void display(int xOffset, int yOffset) override
 	{
@@ -760,17 +771,8 @@ public:
 
 		const int textY = y0 + (height() - m_text.lineSize()) / 2 - m_text.aboveBase();
 		const PIELIGHT textColor = over ? WZCOL_TEXT_BRIGHT : WZCOL_TEXT_MEDIUM;
-		int room = width();
-		const bool truncated = m_text.width() > room;
-		if (truncated)
-		{
-			room -= iV_GetEllipsisWidth(m_text.getFontID()) + 2;
-		}
-		m_text.render(x0, textY, textColor, 0.f, room);
-		if (truncated)
-		{
-			iV_DrawEllipsis(m_text.getFontID(), Vector2f(x0 + room + 2, textY), textColor);
-		}
+		m_text.setText(m_text.getText(), m_text.getFontID(), std::max(1, width()));
+		m_text.render(x0, textY, textColor);
 	}
 
 private:
@@ -797,6 +799,15 @@ static void displayResearchSearchBox(WIDGET *psWidget, UDWORD xOffset, UDWORD yO
 	W_EDITBOX *editBox = static_cast<W_EDITBOX *>(psWidget);
 	const float x0 = static_cast<float>(editBox->x() + xOffset);
 	const float y0 = static_cast<float>(editBox->y() + yOffset);
+	const bool skinned = hudWindowSkinned();
+	editBox->setPlaceholderTextColor(skinned ? currentHudSkin().colors().textSecondary : WZCOL_TEXT_MEDIUM);
+	editBox->setTextColor(skinned ? optional<PIELIGHT>(currentHudSkin().colors().textPrimary) : nullopt);
+	if (skinned)
+	{
+		currentHudSkin().drawInputField(WzRect(static_cast<int>(x0), static_cast<int>(y0), editBox->width(), editBox->height()),
+		                                editBox->isEditing());
+		return;
+	}
 	const PIELIGHT border = editBox->isEditing() ? WZCOL_TEXT_BRIGHT : borderColor();
 	pie_DrawRoundedBox(x0, y0, x0 + static_cast<float>(editBox->width()), y0 + static_cast<float>(editBox->height()),
 	                   pal_RGBA(255, 255, 255, 10), 4.f, border, 1.f);
@@ -834,7 +845,7 @@ void WzResearchTreeView::addSearch()
 		}
 	});
 
-	m_names = makeResearchActionButton(_("Names"), _("Show a name on every topic"));
+	m_names = makeDetailPanelToolbarButton(_("Names"), _("Show a name on every topic"));
 	attach(m_names);
 	m_names->addOnClickHandler([](W_BUTTON& button) {
 		auto view = std::dynamic_pointer_cast<WzResearchTreeView>(button.parent());
@@ -847,7 +858,7 @@ void WzResearchTreeView::addSearch()
 	if (m_ownSeat.has_value())
 	{
 		// Beside the switcher on the title bar, so not attached here
-		m_ownSeatChip = makeResearchActionButton(WzString::fromUtf8(BACK_ARROW) + WzString::fromUtf8(_("My tree")),
+		m_ownSeatChip = makeDetailPanelToolbarButton(WzString::fromUtf8(BACK_ARROW) + WzString::fromUtf8(_("My tree")),
 		                                         WzString::fromUtf8(_("Go back to your own research")));
 		m_ownSeatChip->hide();
 		std::weak_ptr<WzResearchTreeView> weakSelf = std::dynamic_pointer_cast<WzResearchTreeView>(shared_from_this());
@@ -879,7 +890,7 @@ void WzResearchTreeView::addSearch()
 			}
 		});
 
-		m_idleChip = makeResearchActionButton(WzString(), WzString());
+		m_idleChip = makeDetailPanelToolbarButton(WzString(), WzString(), true);
 		attach(m_idleChip);
 		m_idleChip->hide();
 		m_idleChip->addOnClickHandler([](W_BUTTON& button) {
@@ -890,7 +901,7 @@ void WzResearchTreeView::addSearch()
 			}
 		});
 
-		m_wasteChip = makeResearchActionButton(WzString(), WzString());
+		m_wasteChip = makeDetailPanelToolbarButton(WzString(), WzString(), true);
 		attach(m_wasteChip);
 		m_wasteChip->hide();
 		m_wasteChip->addOnClickHandler([](W_BUTTON& button) {
@@ -906,8 +917,8 @@ void WzResearchTreeView::addSearch()
 	attach(m_traceBar);
 	m_traceBar->hide();
 
-	m_traceExit = makeResearchQuietButton(WzString::fromUtf8(BACK_ARROW) + WzString::fromUtf8(_("Tree View")),
-	                                       WzString::fromUtf8(_("Go back to the whole tree")));
+	m_traceExit = makeDetailPanelToolbarButton(WzString::fromUtf8(BACK_ARROW) + WzString::fromUtf8(_("Tree View")),
+	                                           WzString::fromUtf8(_("Go back to the whole tree")), false, true);
 	attach(m_traceExit);
 	m_traceExit->hide();
 	m_traceExit->addOnClickHandler([](W_BUTTON& button) {
@@ -1290,6 +1301,21 @@ void WzResearchTreeView::revealSomethingToResearch()
 	}
 }
 
+void WzResearchTreeView::revealResearch(uint16_t researchIndex)
+{
+	if (m_canvas == nullptr)
+	{
+		return;
+	}
+	if (!m_canvas->revealResearch(researchIndex) && m_canvas->isFocused())
+	{
+		m_canvas->toggleFocusOnSelection();
+		updateTraceBar();
+		geometryChanged();
+		m_canvas->revealResearch(researchIndex);
+	}
+}
+
 void WzResearchTreeView::revealDuplicatedResearch()
 {
 	if (m_canvas == nullptr || m_canvas->duplicatedTopics().empty())
@@ -1326,24 +1352,32 @@ void WzResearchTreeView::display(int xOffset, int yOffset)
 	const float y0 = static_cast<float>(yOffset + y());
 	const float x1 = x0 + static_cast<float>(width());
 	const float y1 = y0 + static_cast<float>(m_toolbarHeight);
+	if (hudWindowSkinned())
+	{
+		// On the window's panel, under its title bar, with the title bar's divider
+		pie_UniTransBoxFill(x0, y1 - 1.f, x1, y1, pal_RGBA(120, 150, 190, 48));
+		return;
+	}
 	pie_UniTransBoxFill(x0, y0, x1, y1, TOOLBAR_FILL);
 	iV_Line(static_cast<int>(x0), static_cast<int>(y1), static_cast<int>(x1), static_cast<int>(y1), pal_RGBA(0, 0, 0, 150));
 }
 
 void WzResearchTreeView::geometryChanged()
 {
+	const bool skinned = hudWindowSkinned();
 	const int padX = OVERLAY_INSET;
-	const int row = TOOLBAR_PAD;
+	const int row = skinned ? HUD_TOOLBAR_PAD : TOOLBAR_PAD;
+	const int rowHeight = skinned ? HUD_TOP_ROW_HEIGHT : TOP_ROW_HEIGHT;
 	int top = 0;
 	const int searchWidth = std::min(SEARCH_WIDTH, std::max(10, width() - padX * 2));
 	if (m_searchBox)
 	{
-		m_searchBox->setGeometry(padX, row, searchWidth, TOP_ROW_HEIGHT);
+		m_searchBox->setGeometry(padX, row, searchWidth, rowHeight);
 	}
 	if (m_names)
 	{
 		m_names->setGeometry(std::max(padX, width() - NAMES_BUTTON_WIDTH - padX),
-		                     row, std::min(NAMES_BUTTON_WIDTH, width()), TOP_ROW_HEIGHT);
+		                     row, std::min(NAMES_BUTTON_WIDTH, width()), rowHeight);
 	}
 	if (m_labStrip)
 	{
@@ -1351,20 +1385,20 @@ void WzResearchTreeView::geometryChanged()
 		int at = padX + searchWidth + TOP_ROW_GAP * 2;
 		if (m_idleChip && m_idleChip->visible())
 		{
-			m_idleChip->setGeometry(at, row, IDLE_CHIP_WIDTH, TOP_ROW_HEIGHT);
+			m_idleChip->setGeometry(at, row, IDLE_CHIP_WIDTH, rowHeight);
 			at += IDLE_CHIP_WIDTH + TOP_ROW_GAP;
 		}
 		if (m_wasteChip && m_wasteChip->visible())
 		{
-			m_wasteChip->setGeometry(at, row, WASTE_CHIP_WIDTH, TOP_ROW_HEIGHT);
+			m_wasteChip->setGeometry(at, row, WASTE_CHIP_WIDTH, rowHeight);
 			at += WASTE_CHIP_WIDTH + TOP_ROW_GAP;
 		}
 		const int room = std::max(0, width() - NAMES_BUTTON_WIDTH - padX - TOP_ROW_GAP - at);
-		m_labStrip->setGeometry(at, row, std::min(room, m_labStrip->idealWidth()), TOP_ROW_HEIGHT);
+		m_labStrip->setGeometry(at, row, std::min(room, m_labStrip->idealWidth()), rowHeight);
 	}
 	if (m_searchBox || m_perspectives || m_names || m_labStrip)
 	{
-		top = row + TOP_ROW_HEIGHT + TOOLBAR_PAD;
+		top = row + rowHeight + row;
 	}
 	m_toolbarHeight = top;
 

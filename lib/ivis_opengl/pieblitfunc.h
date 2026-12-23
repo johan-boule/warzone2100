@@ -38,13 +38,17 @@
 #include "lib/framework/wzstring.h"
 #include "lib/framework/geometry.h"
 #include <glm/mat4x4.hpp>
+#include <glm/vec2.hpp>
+#include <nonstd/optional.hpp>
 #include "piedef.h"
 #include "ivisdef.h"
 #include "pietypes.h"
 #include "piepalette.h"
 #include "pieclip.h"
 #include <list>
+#include <vector>
 #include <map>
+#include <memory>
 
 /***************************************************************************/
 /*
@@ -144,6 +148,9 @@ static inline void iV_Box(int x0, int y0, int x1, int y1, PIELIGHT first)
 {
 	iV_Box2(x0, y0, x1, y1, first, first);
 }
+/// The pipelines the interface's drawing binds - images, text, boxes, lines, the radar (to build them ahead: see
+/// render_graph/pipeline_prewarm.h)
+void pie_DeclareInterfacePipelines(std::vector<void (*)()>& out);
 void pie_BoxFill(int x0, int y0, int x1, int y1, PIELIGHT colour);
 void pie_BoxFillf(float x0, float y0, float x1, float y1, PIELIGHT colour);
 void pie_BoxFill_alpha(int x0, int y0, int x1, int y1, PIELIGHT colour);
@@ -244,6 +251,21 @@ private:
 
 void iV_DrawImageAnisotropic(gfx_api::texture& TextureID, Vector2i Position, Vector2f offset, Vector2f size, float angle, PIELIGHT colour);
 void iV_DrawImageText(gfx_api::texture& TextureID, Vector2f Position, Vector2f offset, Vector2f size, float angle, PIELIGHT colour);
+/// A whole texture (straight alpha) drawn into a rectangle, multiplied by the given color
+void iV_DrawTextureTinted(gfx_api::texture& TextureID, Vector2f position, Vector2f size, PIELIGHT colour, const glm::mat4 &modelViewProjection = defaultProjectionMatrix());
+/// A region of a texture (ex. an atlas) drawn into a rectangle, multiplied by the given color
+struct TextureRegionDraw
+{
+	Vector2f position;
+	Vector2f size;
+	Vector2i texturePosition;  ///< (in the texture's pixels)
+	Vector2i textureSize;
+	PIELIGHT colour;
+};
+/// Draws regions of one texture of textureSize pixels (straight alpha), binding the pipeline and the texture once
+void iV_DrawTextureRegions(gfx_api::texture& TextureID, Vector2i textureSize, const std::vector<TextureRegionDraw> &regions);
+/// The same, with the regions in their own space, drawn through modelViewProjection (ex. rotated with the radar)
+void iV_DrawTextureRegions(gfx_api::texture& TextureID, Vector2i textureSize, const std::vector<TextureRegionDraw> &regions, const glm::mat4 &modelViewProjection);
 void iV_DrawImageTextClipped(gfx_api::texture& TextureID, Vector2i textureSize, Vector2f Position, Vector2f offset, Vector2f size, float angle, PIELIGHT colour, const WzClippingRectF& clippingRect);
 void iV_DrawImage(IMAGEFILE *ImageFile, UWORD ID, int x, int y, const glm::mat4 &modelViewProjection = defaultProjectionMatrix(), BatchedImageDrawRequests* pBatchedRequests = nullptr, uint8_t alpha = 255);
 void iV_DrawImageTint(IMAGEFILE *ImageFile, UWORD ID, float x, float y, PIELIGHT color, optional<Vector2f> size = nullopt, const glm::mat4 &modelViewProjection = defaultProjectionMatrix(), BatchedImageDrawRequests* pBatchedRequests = nullptr);
@@ -288,11 +310,68 @@ void pie_DrawGradientRoundedBox(float x0, float y0, float x1, float y1, PIELIGHT
 // reshapes the corners). Draws nothing when the rect is fully outside.
 void pie_DrawRoundedBoxClipped(float x0, float y0, float x1, float y1, PIELIGHT fill, float cornerRadius, PIELIGHT borderColour, float borderWidth, const WzRect& clipRect);
 void pie_DrawGradientRoundedBoxClipped(float x0, float y0, float x1, float y1, PIELIGHT from, PIELIGHT to, bool horizontalGradient, float falloffExponent, const glm::vec4& cornerRadii, PIELIGHT borderColour, float borderWidth, const WzRect& clipRect);
+/// Corner shapes of the styled boxes (shaders/ui_shape.glsl)
+enum class UiBoxShape : uint8_t
+{
+	Rounded = 0,   ///< quarter circles
+	Chamfered = 1, ///< 45 degree cuts, every corner of the result softened (an octagon, for a square)
+	HexEnds = 2,   ///< the left and right ends come to a point (a cut two opposite corners: Chamfered with two zero corners)
+};
+
+/// One styled box: its shape, fill (flat, or a gradient) and border, for pie_DrawRoundedBox
+struct UiBoxStyle
+{
+	UiBoxShape shape = UiBoxShape::Rounded;
+	/// Per corner (topLeft, topRight, bottomLeft, bottomRight), in pixels: the radius (Rounded) or the length of the cut
+	/// along each side (Chamfered). HexEnds uses the larger of each end's two as how far in that end's point starts.
+	/// 0 = a sharp corner (Chamfered and HexEnds still soften it)
+	glm::vec4 corners = glm::vec4(0.f);
+	/// Chamfered and HexEnds: how much every corner is rounded, in pixels
+	float soften = 2.f;
+	PIELIGHT fill = {};
+	/// A vertical gradient from `fill` (top) to this (bottom), if set
+	nonstd::optional<PIELIGHT> fillBottom;
+	PIELIGHT border = {};
+	float borderWidth = 0.f;
+	/// Border dashes along each straight side, in pixels (0 = a solid border), at least dashGap apart
+	float dashLength = 0.f;
+	float dashGap = 0.f;
+	/// Alpha fade width at the edge, in pixels (1 = crisp anti-aliasing)
+	float edgeSoftness = 1.f;
+};
+/// The styled box. Any clip and edge fade set by pie_PushUIClip applies, as with the other boxes here
+void pie_DrawRoundedBox(float x0, float y0, float x1, float y1, const UiBoxStyle &style);
+/// The same, cut at clipRect (screen space)
+void pie_DrawRoundedBoxClipped(float x0, float y0, float x1, float y1, const UiBoxStyle &style, const WzRect &clipRect);
+
+/// Edge fades for a clipped region (ex. a scrolling list's ends): how far in from each edge drawing fades out, in
+/// pixels (0 = a crisp cut)
+struct UiClipFade
+{
+	float top = 0.f;
+	float bottom = 0.f;
+	float left = 0.f;
+	float right = 0.f;
+};
+/// Clips what is drawn after it - the styled boxes here, text and images (iV_DrawImage*, WzText) - to `rect` (screen
+/// space), fading out over the fade lengths inside its edges, until the matching pie_PopUIClip. Nested clips intersect
+/// (each edge fades as the clip it comes from asks). Other draws are cut at the rect's edges by a scissor rectangle,
+/// without a fade.
+void pie_PushUIClip(const WzRect &rect, const UiClipFade &fade = {});
+void pie_PopUIClip();
+/// The clip in force (pie_PushUIClip), if any
+nonstd::optional<WzRect> pie_CurrentUIClip();
+
+// Rounded box with a dashed border (whole dashes on the straight sides, at least dashGap apart, and whole corners)
+void pie_DrawDashedRoundedBox(float x0, float y0, float x1, float y1, PIELIGHT fill, float cornerRadius, PIELIGHT borderColour, float borderWidth, float dashLength, float dashGap);
 // Rounded box with a wide, soft alpha falloff at the edge (ex. glowing dots/motes)
 void pie_DrawSoftRoundedBox(float x0, float y0, float x1, float y1, PIELIGHT fill, float cornerRadius, float edgeSoftness);
 // Same soft box, rotated by angleRadians about its center (positive = clockwise on screen).
 // centerX/centerY position the box center on screen.
 void pie_DrawSoftRoundedBoxRotated(float centerX, float centerY, float width, float height, float angleRadians, PIELIGHT fill, float cornerRadius, float edgeSoftness);
+/// A rounded box in its own space, drawn through modelViewProjection (ex. rotated with the radar). That space should
+/// keep the screen's scale, as its edges are smoothed over its pixels
+void pie_DrawRoundedBoxTransformed(const glm::mat4 &modelViewProjection, float x0, float y0, float x1, float y1, PIELIGHT fill, float cornerRadius, PIELIGHT borderColour, float borderWidth, float edgeSoftness = 1.f);
 
 bool assertValidImage(IMAGEFILE *imageFile, unsigned id);
 

@@ -34,6 +34,11 @@
 
 // 65536 / 360 = 8192 / 45, with a bit less overflow risk.
 #define DEG(degrees) ((degrees) * 8192 / 45)
+// Inverse of DEG(): internal 0-65535 units -> whole degrees 0-359 (as stored in BJO files)
+static inline uint32_t directionToDegrees(uint16_t direction)
+{
+	return ((static_cast<uint32_t>(direction) * 360u + 32768u) / 65536u) % 360u;
+}
 
 // MARK: - Handling game.map / MapData files
 
@@ -408,7 +413,13 @@ static inline optional<uint32_t> jsonGetFileFormatVersion(const std::string& fil
 			debug(pCustomLogger, LOG_ERROR, "%s: \"version\" key is not a number", filename.c_str());
 			return nullopt;
 		}
-		fileFormatVersion = it_version->get<uint32_t>();
+		auto version = jsonGetIntegral<uint32_t>(*it_version);
+		if (!version.has_value())
+		{
+			debug(pCustomLogger, LOG_ERROR, "%s: \"version\" key is out of range", filename.c_str());
+			return nullopt;
+		}
+		fileFormatVersion = version.value();
 		if (fileFormatVersion == 1)
 		{
 			debug(pCustomLogger, LOG_ERROR, "%s: Unsupported file \"version\" (%" PRIu32 ") - version 1 lacks a \"version\" key", filename.c_str(), fileFormatVersion);
@@ -450,7 +461,7 @@ static inline optional<std::vector<T>> jsonGetListOfType(const nlohmann::json& o
 		}
 		// process non-array
 		try {
-			result.push_back(it->get<T>());
+			result.push_back(jsonGetIntegralOrThrow<T>(*it));
 		}
 		catch (const std::exception &e) {
 			debug(pCustomLogger, LOG_ERROR, "%s: Invalid \"%s\" (unable to convert to desired output type) for: %s; error: %s", jsonContext.filename, key.c_str(), jsonContext.jsonPath, e.what());
@@ -462,7 +473,7 @@ static inline optional<std::vector<T>> jsonGetListOfType(const nlohmann::json& o
 	try {
 		for (size_t idx = 0; idx < minItems; idx++)
 		{
-			result.push_back(it->at(idx).get<T>());
+			result.push_back(jsonGetIntegralOrThrow<T>(it->at(idx)));
 		}
 	}
 	catch (const std::exception &e) {
@@ -481,7 +492,7 @@ static inline optional<std::vector<T>> jsonGetListOfType(const nlohmann::json& o
 		try {
 			for (size_t idx = minItems; idx < it->size(); idx++)
 			{
-				if (it->at(idx).get<T>() != 0)
+				if (jsonGetIntegralOrThrow<T>(it->at(idx)) != 0)
 				{
 					debug(pCustomLogger, LOG_INFO_VERBOSE, "%s: Ignoring non-0 \"%s[%zu]\" for: %s", jsonContext.filename, key.c_str(), idx, jsonContext.jsonPath);
 				}
@@ -520,7 +531,7 @@ static optional<int8_t> jsonGetPlayerFromObj(const nlohmann::json& obj, MapType 
 				debug(pCustomLogger, LOG_INFO_VERBOSE, "Found \"player\" for non-campaign/savegame.");
 				// however, proceed anyway (for now)
 			}
-			return it->get<int8_t>();
+			return jsonGetIntegral<int8_t>(*it);
 		}
 		// otherwise, invalid json type
 		return nullopt;
@@ -537,7 +548,7 @@ static optional<int8_t> jsonGetPlayerFromObj(const nlohmann::json& obj, MapType 
 			// invalid json type
 			return nullopt;
 		}
-		return it->get<int8_t>();
+		return jsonGetIntegral<int8_t>(*it);
 	}
 	// No player info found!
 	return nullopt;
@@ -607,7 +618,13 @@ static inline bool jsonGetBaseMapObjectInfo(T& mapObj, uint32_t jsonFileVersion,
 			debug(pCustomLogger, LOG_ERROR, "%s: Unexpected type of \"id\" key (expecting number) for: %s", jsonContext.filename, jsonContext.jsonPath);
 			return false;
 		}
-		uint32_t id = jsonObj["id"].get<uint32_t>();
+		auto idOpt = jsonGetIntegral<uint32_t>(*it_id);
+		if (!idOpt.has_value())
+		{
+			debug(pCustomLogger, LOG_ERROR, "%s: \"id\" value is out of range for: %s", jsonContext.filename, jsonContext.jsonPath);
+			return false;
+		}
+		uint32_t id = idOpt.value();
 		if (id > 0)
 		{
 			mapObj.id = id;
@@ -1048,7 +1065,7 @@ bool writeMapStructureInitBJO(const std::vector<Structure>& structures, uint32_t
 
 		if (!pStream->writeULE32(structureId)
 			|| !pStream->writeULE32(structure.position.x) || !pStream->writeULE32(structure.position.y) || !pStream->writeULE32(0)
-			|| !pStream->writeULE32(static_cast<uint32_t>(structure.direction)) // TODO: Conversion / manipulation needed?
+			|| !pStream->writeULE32(directionToDegrees(structure.direction))
 			|| !pStream->writeULE32(bjoPlayer)
 			|| !pStream->writeSLE32(0) // BOOL inFire
 			|| !pStream->writeULE32(0) // burnStart
@@ -1420,7 +1437,7 @@ bool writeMapDroidInitBJO(const std::vector<Droid>& droids, uint32_t mapMaxPlaye
 
 		if (!pStream->writeULE32(droidId)
 			|| !pStream->writeULE32(droid.position.x) || !pStream->writeULE32(droid.position.y) || !pStream->writeULE32(0)
-			|| !pStream->writeULE32(static_cast<uint32_t>(droid.direction)) // TODO: Conversion / manipulation needed?
+			|| !pStream->writeULE32(directionToDegrees(droid.direction))
 			|| !pStream->writeULE32(bjoPlayer)
 			|| !pStream->writeSLE32(0) // BOOL inFire
 			|| !pStream->writeULE32(0) // burnStart
@@ -1810,7 +1827,7 @@ bool writeMapFeatureInitBJO(const std::vector<Feature>& features, uint32_t mapMa
 
 		if (!pStream->writeULE32(featureId)
 			|| !pStream->writeULE32(feature.position.x) || !pStream->writeULE32(feature.position.y) || !pStream->writeULE32(0)
-			|| !pStream->writeULE32(static_cast<uint32_t>(feature.direction)) // TODO: Conversion / manipulation needed?
+			|| !pStream->writeULE32(directionToDegrees(feature.direction))
 			|| !pStream->writeULE32(bjoPlayer)
 			|| !pStream->writeSLE32(0) // BOOL inFire
 			|| !pStream->writeULE32(0) // burnStart
@@ -1938,7 +1955,8 @@ constexpr uint32_t MaxGameJSFileSize = 1 * 1024 * 1024;
 // Load a map from a specified folder path + mapType + maxPlayers + random seed (only used for script-generated maps), optionally supplying:
 // - a logger
 // - a WzMap::IOProvider
-std::shared_ptr<Map> Map::loadFromPath(const std::string& mapFolderPath, MapType mapType, uint32_t mapMaxPlayers, uint32_t seed, std::shared_ptr<LoggingProtocol> logger, std::shared_ptr<IOProvider> mapIO)
+// - a StopCheck, to stop a map script early
+std::shared_ptr<Map> Map::loadFromPath(const std::string& mapFolderPath, MapType mapType, uint32_t mapMaxPlayers, uint32_t seed, std::shared_ptr<LoggingProtocol> logger, std::shared_ptr<IOProvider> mapIO, const StopCheck& shouldStop)
 {
 	if (!mapIO)
 	{
@@ -1962,7 +1980,7 @@ std::shared_ptr<Map> Map::loadFromPath(const std::string& mapFolderPath, MapType
 
 			debug(logger.get(), LOG_INFO, "Loading: %s", gameJSPath.c_str());
 			// Load script map, which actually loads everything
-			auto result = runMapScript(fileData, gameJSPath, seed, false, logger.get());
+			auto result = runMapScript(fileData, gameJSPath, seed, false, logger.get(), shouldStop);
 			if (result)
 			{
 				result->m_mapFolderPath = mapFolderPath;
@@ -2371,7 +2389,7 @@ optional<Map::LoadedFormat> Map::loadedMapFormat()
 	return nullopt; // silence warning
 }
 
-std::shared_ptr<Map> Map::generateFromExistingScriptMap(uint32_t seed, std::shared_ptr<LoggingProtocol> logger /*= nullptr*/)
+std::shared_ptr<Map> Map::generateFromExistingScriptMap(uint32_t seed, std::shared_ptr<LoggingProtocol> logger /*= nullptr*/, const StopCheck& shouldStop /*= nullptr*/)
 {
 	if (!m_wasScriptGenerated || m_mapScriptContents == nullptr)
 	{
@@ -2380,7 +2398,7 @@ std::shared_ptr<Map> Map::generateFromExistingScriptMap(uint32_t seed, std::shar
 
 	std::string gameJSPath = m_mapIO->pathJoin(m_mapFolderPath, "game.js");
 	// Load script map, which actually loads everything
-	auto result = runMapScript(*m_mapScriptContents.get(), gameJSPath, seed, false, logger.get());
+	auto result = runMapScript(*m_mapScriptContents.get(), gameJSPath, seed, false, logger.get(), shouldStop);
 	if (result)
 	{
 		result->m_mapFolderPath = m_mapFolderPath;

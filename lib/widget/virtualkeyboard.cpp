@@ -104,6 +104,7 @@ struct VirtualKeyboardState
 	bool sessionRequested = false;  // the player asked for the keyboard (code focusing an edit box doesn't count)
 	bool sessionShown = false;
 	uint32_t physicalKeyPressCount = 0;
+	const W_EDITBOX *pressedEditBox = nullptr;  // this frame, by virtualKeyboardNoteEditBoxPressed()
 
 	bool nextSessionRequested = false;  // by virtualKeyboardRequestForNextTextEntry()
 	uint32_t nextSessionRequestExpiry = 0;
@@ -316,8 +317,6 @@ private:
 	VirtualKeyboardForm* owner;
 	size_t index;
 	WzText labelText;
-	WzString cachedLabel;
-	iV_fonts cachedFont = font_count;
 	WzText popupHintText;
 	WzString cachedPopupHint;
 };
@@ -352,8 +351,6 @@ private:
 	VirtualKeyboardForm* owner;
 	size_t index;
 	WzText labelText;
-	WzString cachedLabel;
-	iV_fonts cachedFont = font_count;
 };
 
 // The pop-up's panel, holding its items
@@ -1280,16 +1277,10 @@ void VirtualKeyWidget::display(int xOffset, int yOffset)
 	{
 		return;
 	}
-	if (label != cachedLabel || font != cachedFont)
-	{
-		cachedLabel = label;
-		cachedFont = font;
-		labelText.setText(label, font);
-	}
-	const int maxLabelWidth = width() - 6;
+	labelText.setText(label, font, std::max(width() - 6, 1));
 	const float textX = x0 + static_cast<float>(std::max(3, (width() - labelText.width()) / 2));
 	const float textY = y0 + static_cast<float>((height() - labelText.lineSize()) / 2 - labelText.aboveBase());
-	labelText.render(textX, textY, WZCOL_TEXT_BRIGHT, 0.f, maxLabelWidth);
+	labelText.render(textX, textY, WZCOL_TEXT_BRIGHT);
 
 	// a hint that holding the key opens a pop-up
 	const WzString popupHint = owner->popupHint(index);
@@ -1335,15 +1326,10 @@ void PopupItemWidget::display(int xOffset, int yOffset)
 
 	const WzString& label = owner->popupLabel(index);
 	const iV_fonts font = owner->keyLabelFont();
-	if (!(label == cachedLabel) || font != cachedFont)
-	{
-		cachedLabel = label;
-		cachedFont = font;
-		labelText.setText(label, font);
-	}
+	labelText.setText(label, font, std::max(width() - 6, 1));
 	const float textX = x0 + static_cast<float>(std::max(3, (width() - labelText.width()) / 2));
 	const float textY = y0 + static_cast<float>((height() - labelText.lineSize()) / 2 - labelText.aboveBase());
-	labelText.render(textX, textY, WZCOL_TEXT_BRIGHT, 0.f, width() - 6);
+	labelText.render(textX, textY, WZCOL_TEXT_BRIGHT);
 }
 
 // MARK: - Showing and hiding
@@ -1472,7 +1458,7 @@ static bool wantKeyboard()
 		case VirtualKeyboardMode::Automatic:
 			// once shown it stays for the session, even if the mouse moves
 			return vk.sessionShown
-				|| ((isGamepadActiveInput() || inputLastPointerInputWasTouch()) && !wzSystemScreenKeyboardWillShow());
+				|| (inputActiveSource() != InputSource::KeyboardMouse && !wzSystemScreenKeyboardWillShow());
 		case VirtualKeyboardMode::System:
 		case VirtualKeyboardMode::Disabled:
 			return false;
@@ -1571,11 +1557,18 @@ void virtualKeyboardRequestForNextTextEntry()
 	vk.nextSessionRequestExpiry = now + NEXT_SESSION_REQUEST_MS;
 }
 
+void virtualKeyboardNoteEditBoxPressed(const W_EDITBOX *editBox)
+{
+	state().pressedEditBox = editBox;
+}
+
 void virtualKeyboardUpdate()
 {
 	auto& vk = state();
 	notePhysicalKeyPresses();
 	auto editBox = W_EDITBOX::currentEditBox();
+	const bool editBoxPressed = editBox && vk.pressedEditBox == editBox.get();
+	vk.pressedEditBox = nullptr;
 	if (!editBox || vk.mode == VirtualKeyboardMode::System || vk.mode == VirtualKeyboardMode::Disabled)
 	{
 		hideKeyboard();
@@ -1583,8 +1576,6 @@ void virtualKeyboardUpdate()
 		return;
 	}
 
-	const bool editBoxPressed = mousePressed(MOUSE_LMB)
-		&& WzRect(editBox->screenPosX(), editBox->screenPosY(), editBox->width(), editBox->height()).contains(mouseX(), mouseY());
 	if (vk.sessionEditBox.lock() != editBox)
 	{
 		// a new editing session

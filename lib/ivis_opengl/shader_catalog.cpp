@@ -32,7 +32,7 @@ namespace
 {
 
 constexpr shader_spec_mask SPEC_SHADOW =
-	spec_shadow_mode | spec_shadow_filter_size | spec_shadow_cascades;
+	spec_shadow_mode | spec_shadow_filter_size | spec_shadow_cascades | spec_contact_shadows;
 constexpr shader_spec_mask SPEC_SHADOW_AND_LIGHTS =
 	SPEC_SHADOW | spec_point_light_enabled;
 
@@ -68,14 +68,14 @@ constexpr std::array<shader_program_desc, SHADER_MAX> make_catalog_table()
 	t[SHADER_WATER_DEPTH_PREPASS_BUMP] = make_program("water bump depth prepass program", "water_depth_prepass_bump.vert", "water_depth_prepass_bump.frag");
 	t[SHADER_RECT] = make_program("Rect program", "rect.vert", "rect.frag");
 	t[SHADER_RECT_INSTANCED] = make_program("Rect instanced program", "rect_instanced.vert", "rect_instanced.frag");
-	t[SHADER_TEXRECT] = make_program("Textured rect program", "rect.vert", "texturedrect.frag");
+	t[SHADER_TEXRECT] = make_program("Textured rect program", "rect_fade.vert", "texturedrect_fade.frag");
 	t[SHADER_GFX_COLOUR] = make_program("gfx_color program", "gfx_color.vert", "gfx.frag");
 	t[SHADER_GFX_TEXT] = make_program("gfx_text program", "gfx_text.vert", "texturedrect.frag");
 	t[SHADER_SKYBOX] = make_program("skybox program", "skybox.vert", "skybox.frag");
 	t[SHADER_GENERIC_COLOR] = make_program("generic color program", "generic.vert", "rect.frag");
 	t[SHADER_CONSTRUCTION_LINE] = make_program("construction line program", "construction_line.vert", "construction_line.frag");
 	t[SHADER_LINE] = make_program("line program", "line.vert", "rect.frag");
-	t[SHADER_TEXT] = make_program("Text program", "rect.vert", "text.frag");
+	t[SHADER_TEXT] = make_program("Text program", "rect_fade.vert", "text.frag");
 	t[SHADER_UI_BOX] = make_program("UI box program", "uibox.vert", "uibox.frag");
 	t[SHADER_TERRAIN_COMBINED_CLASSIC] = make_program("terrain decals program", "terrain_combined.vert", "terrain_combined_classic.frag", nullptr, nullptr, SPEC_SHADOW);
 	t[SHADER_TERRAIN_COMBINED_MEDIUM] = make_program("terrain decals program", "terrain_combined.vert", "terrain_combined_medium.frag", nullptr, nullptr, SPEC_SHADOW);
@@ -99,6 +99,8 @@ constexpr std::array<shader_program_desc, SHADER_MAX> make_catalog_table()
 	t[SHADER_SCENE_COMPOSE_SSAO] = make_program("Scene compose SSAO program", "postprocess_fullscreen.vert", "scene_compose_ssao.frag");
 	t[SHADER_SSR_GENERATE] = make_program("SSR generate program", "postprocess_fullscreen.vert", "ssr_generate.frag");
 	t[SHADER_SSR_BLUR] = make_program("SSR blur program", "postprocess_fullscreen.vert", "ssr_blur.frag");
+	t[SHADER_CONTACT_SHADOW_GENERATE] = make_program("Contact shadow generate program", "postprocess_fullscreen.vert", "contact_shadow_generate.frag");
+	t[SHADER_CONTACT_SHADOW_BLUR] = make_program("Contact shadow blur program", "postprocess_fullscreen.vert", "ssao_blur.frag");
 	t[SHADER_SCENE_COMPOSE_SSR] = make_program("Scene compose SSR program", "postprocess_fullscreen.vert", "scene_compose_ssr.frag");
 	t[SHADER_SCENE_FOG] = make_program("Scene fog program", "postprocess_fullscreen.vert", "scene_fog.frag");
 	t[SHADER_SCENE_TONEMAP] = make_program("Scene tonemap program", "postprocess_fullscreen.vert", "scene_tonemap.frag");
@@ -106,6 +108,28 @@ constexpr std::array<shader_program_desc, SHADER_MAX> make_catalog_table()
 	t[SHADER_RANGE_RING_COMPOSITE] = make_program("Range ring composite program", "postprocess_fullscreen.vert", "range_ring_composite.frag");
 	t[SHADER_BLOOM_DOWNSAMPLE] = make_program("Bloom downsample program", "postprocess_fullscreen.vert", "bloom_downsample.frag");
 	t[SHADER_BLOOM_UPSAMPLE] = make_program("Bloom upsample program", "postprocess_fullscreen.vert", "bloom_upsample.frag");
+	t[SHADER_MENU_SHOWCASE] = make_program("Design Bay model program", "menu_showcase.vert", "menu_showcase.frag");
+	t[SHADER_MENU_SHOWCASE_SHADOWED] = make_program("Design Bay shadowed model program", "menu_showcase.vert", "menu_showcase_shadowed.frag");
+	t[SHADER_MENU_SHOWCASE_DEPTH] = make_program("Design Bay shadow depth program", "menu_showcase_depth.vert", "menu_showcase_depth.frag");
+	t[SHADER_MENU_SHOWCASE_DEPTH_KEY] = make_program("Design Bay key light depth program", "menu_showcase_depth.vert", "menu_showcase_depth_key.frag");
+	t[SHADER_MENU_BACKGROUND] = make_program("Design Bay background program", "postprocess_fullscreen.vert", "menu_background.frag");
+	t[SHADER_MENU_BACKGROUND_SHADOWED] = make_program("Design Bay shadowed background program", "postprocess_fullscreen.vert", "menu_background_shadowed.frag");
+	t[SHADER_MENU_BACKGROUND_GLOSSY] = make_program("Design Bay glossy floor background program", "postprocess_fullscreen.vert", "menu_background_glossy.frag");
+	t[SHADER_MENU_PARTICLE] = make_program("Design Bay particle program", "menu_particle.vert", "menu_particle.frag");
+	t[SHADER_MENU_FROSTED] = make_program("Frosted glass panel program", "menu_frosted.vert", "menu_frosted.frag");
+	t[SHADER_MENU_SPRITE] = make_program("Design Bay sprite program", "menu_particle.vert", "menu_sprite.frag");
+	t[SHADER_MENU_DETAIL] = make_program("Design Bay detail program", "postprocess_fullscreen.vert", "menu_detail.frag");
+	t[SHADER_MENU_HAZE] = make_program("Design Bay haze program", "postprocess_fullscreen.vert", "menu_haze.frag");
+	t[SHADER_MENU_FLOOR_SHADOW] = make_program("Design Bay floor shadow program", "postprocess_fullscreen.vert", "menu_floor_shadow.frag");
+	t[SHADER_MENU_LENS_FX] = make_program("Design Bay lens effects program", "postprocess_fullscreen.vert", "menu_lens_fx.frag");
+	t[SHADER_MENU_BLUR8] = make_program("Design Bay frosted glass downsample program", "postprocess_fullscreen.vert", "menu_blur8.frag");
+	t[SHADER_MENU_CONTACT] = make_program("Design Bay contact shading program", "postprocess_fullscreen.vert", "menu_contact.frag");
+	t[SHADER_MENU_DOF] = make_program("Design Bay depth of field program", "postprocess_fullscreen.vert", "menu_dof.frag");
+	t[SHADER_MENU_DOF_VARIATION] = make_program("Design Bay depth of field variation program", "postprocess_fullscreen.vert", "menu_dof_variation.frag");
+	t[SHADER_MENU_DOF_TILES] = make_program("Design Bay depth of field tiles program", "postprocess_fullscreen.vert", "menu_dof_tiles.frag");
+	t[SHADER_MENU_DOF_REACH] = make_program("Design Bay depth of field reach program", "postprocess_fullscreen.vert", "menu_dof_reach.frag");
+	t[SHADER_MENU_ACCUM] = make_program("Design Bay settled accumulation program", "postprocess_fullscreen.vert", "menu_accum.frag");
+	t[SHADER_MENU_COMPOSITE] = make_program("Design Bay composite program", "postprocess_fullscreen.vert", "menu_composite.frag");
 	t[SHADER_DEBUG_TEXTURE2D_QUAD] = make_program("Debug texture quad program", "quad_texture2d.vert", "quad_texture2d.frag");
 	t[SHADER_DEBUG_TEXTURE2DARRAY_QUAD] = make_program("Debug texture array quad program", "quad_texture2darray.vert", "quad_texture2darray.frag");
 	t[SHADER_DEBUG_TESS_QUAD] = make_program("Debug tessellated quad program", "tess_quad.vert", "tess_quad.frag", "tess_quad.tesc", "tess_quad.tese");
@@ -113,11 +137,36 @@ constexpr std::array<shader_program_desc, SHADER_MAX> make_catalog_table()
 	return t;
 }
 
+constexpr bool has_stage(const shader_program_desc& desc, shader_stage_kind kind)
+{
+	for (uint8_t i = 0; i < desc.stage_count && i < MAX_SHADER_STAGES; ++i)
+	{
+		const shader_stage_file& stage = desc.stages[i];
+		if (stage.kind == kind && stage.basename != nullptr && stage.basename[0] != '\0')
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+constexpr bool program_is_valid(const shader_program_desc& desc)
+{
+	if (shader_is_compute(desc))
+	{
+		return desc.local_size.x > 0 && desc.local_size.y > 0 && desc.local_size.z > 0;
+	}
+	return desc.stage_count >= 2
+		&& has_stage(desc, shader_stage_kind::vertex)
+		&& has_stage(desc, shader_stage_kind::fragment)
+		&& !has_stage(desc, shader_stage_kind::compute);
+}
+
 constexpr bool catalog_is_complete(const std::array<shader_program_desc, SHADER_MAX>& t)
 {
 	for (int i = SHADER_NONE + 1; i < SHADER_MAX; ++i)
 	{
-		if (t[static_cast<size_t>(i)].stage_count < 2)
+		if (!program_is_valid(t[static_cast<size_t>(i)]))
 		{
 			return false;
 		}

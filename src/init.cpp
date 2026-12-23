@@ -30,6 +30,8 @@
 #include <string.h>
 #include <utility>
 
+#include "lib/framework/background_tasks.h"
+#include "lib/framework/waitlog.h"
 #include "lib/framework/frameresource.h"
 #include "lib/framework/file.h"
 #include "lib/framework/physfs_ext.h"
@@ -41,6 +43,7 @@
 #include "lib/ivis_opengl/pieblitfunc.h"
 #include "lib/ivis_opengl/tex.h"
 #include "lib/ivis_opengl/imd.h"
+#include "lib/ivis_opengl/vectorimage.h"
 #include "lib/netplay/netplay.h"
 #include "lib/netplay/sync_debug.h" // resetSyncDebug (clear cold-load reconstruction syncDebug)
 #include "lib/sound/audio_id.h"
@@ -48,9 +51,12 @@
 #include "lib/sound/mixer.h"
 
 #include "init.h"
+#include "titleui/menuscene/menuscene.h"
+#include "titleui/mapbrowser.h"
 
 #include "input/manager.h"
 #include "input/gamepadcursor.h"
+#include "input/touchbindings.h"
 #include "lib/widget/virtualkeyboard.h"
 #include "screens/gamepadlayoutscreen.h"
 #include "advvis.h"
@@ -95,6 +101,9 @@
 #include "multiplay.h"
 #include "ordersource.h"
 #include "multistat.h"
+#include "profiles.h"
+#include "knownplayers.h"
+#include "identitymarks.h"
 #include "notifications.h"
 #include "projectile.h"
 #include "order.h"
@@ -121,9 +130,13 @@
 #include "version.h"
 #include "hci/teamstrategy.h"
 #include "screens/guidescreen.h"
-#include "titleui/widgets/gamebrowserform.h"
+#include "titleui/library/ingamelibrary.h"
+#include "titleui/campaign.h"
 #include "wzapi.h"
 #include "urlrequest.h"
+#include "downloads/downloads.h"
+#include "mapgencachedb.h"
+#include "mapsdatabaseclient.h"
 
 #include "wzphysfszipioprovider.h"
 #include <wzmaplib/map_package.h>
@@ -580,6 +593,20 @@ std::vector<TerrainShaderQuality> getAvailableTerrainShaderQualityTextures()
  * Priority:
  * maps > mods > base > base.wz
  */
+bool isGameDataFile(const char *path)
+{
+	const char *realDir = PHYSFS_getRealDir(path);
+	if (realDir == nullptr)
+	{
+		return false;
+	}
+	const std::string source(realDir);
+	return std::any_of(searchPathRegistry.begin(), searchPathRegistry.end(), [&source](const std::unique_ptr<wzSearchPath> &searchPath) {
+		return source == searchPath->path + "base" || source == searchPath->path + "base.wz"
+			|| source == searchPath->path + "mp" || source == searchPath->path + "mp.wz";
+	});
+}
+
 bool rebuildSearchPath(searchPathMode mode, bool force)
 {
 	std::string tmpstr;
@@ -591,6 +618,11 @@ bool rebuildSearchPath(searchPathMode mode, bool force)
 		|| lastCommand.lastTerrainShaderQuality != currentTerrainShaderQuality
 		|| (use_override_mods && override_mod_list != getModList()))
 	{
+		// Background work reads files (PhysFS won't unmount an archive with files open): stop prefetching
+		// texture pages, which would read from the old search path, and let the work already running finish
+		iV_EndTexturePagePrefetch();
+		wz::finishBackgroundTasks();
+
 		if (mode != mod_clean)
 		{
 			rebuildSearchPath(mod_clean, false);
@@ -1130,6 +1162,7 @@ bool systemInitialise(unsigned int horizScalePercentage, unsigned int vertScaleP
 	// Initialize the iVis text rendering module
 	wzSceneBegin("Main menu loop");
 	iV_TextInit(horizScalePercentage, vertScalePercentage);
+	iV_VectorImagesUpdateScaleFactor(horizScalePercentage, vertScalePercentage);
 
 	pie_InitRadar();
 
@@ -1157,13 +1190,14 @@ void systemShutdown()
 	// as their holders are being shut down too (uiobjectrefs.h).
 	setUiObjectRefsEnabled(false);
 
-	if (bLoadSaveUp)
-	{
-		closeLoadSaveOnShutdown(); // TODO: Ideally this would not be required here (refactor loadsave.cpp / frontend.cpp?)
-	}
+	inGameLibraryClose();
+	campaignModsShutdown(); // (its threads mount and read files)
 
 	NETclose();
 
+	mapBrowserShutdown();
+	WzMapsDatabase::cancelAll(); // its callbacks may still fire, as failures, until urlRequestShutdown()
+	downloadsShutdown(); // before urlRequestShutdown: downloads it stops continue on the next start
 	urlRequestShutdown(); // MUST come after NETclose(), as hosts need a chance to inform lobby they are gone
 
 	seqReleaseAll();
@@ -1186,7 +1220,10 @@ void systemShutdown()
 	}
 
 	// shut down various databases
+	identityMarksShutdown();
 	shutdownKnownPlayers();
+	profilesShutdown();
+	shutdownMapGenCacheDB(); // flushes its writer thread - map browser workers are gone with the title UI
 
 	debug(LOG_MAIN, "shutting down audio subsystems");
 
@@ -1199,15 +1236,23 @@ void systemShutdown()
 		abort();
 	}
 
+	// Background work (such as textures still being prepared) reads files: finish it before anything is torn down
+	{
+		WaitLog waitLog("the background workers");
+		wz::shutdownBackgroundWorkers();
+	}
+
 	debug(LOG_MAIN, "shutting down graphics subsystem");
 	levShutDown();
 	notificationsShutDown();
 	closeGamepadLayoutScreen();
 	virtualKeyboardShutdown();
 	gamepadCursorShutdown();
+	touchBindingsShutdown();
 	widgShutDown();
 	fpathActiveBackend().shutdown();
 	mapShutdown();
+	menuScene_Shutdown();
 	modelShutdown();
 	debug(LOG_MAIN, "shutting down everything else");
 	pal_ShutDown();		// currently unused stub
@@ -1363,14 +1408,7 @@ bool frontendShutdown()
 	}
 
 	changeTitleUI(nullptr);
-	if (challengesUp)
-	{
-		closeChallenges(); // TODO: Ideally this would not be required here (refactor challenge.cpp / frontend.cpp?)
-	}
-	if (bLoadSaveUp)
-	{
-		closeLoadSaveOnShutdown(); // TODO: Ideally this would not be required here (refactor loadsave.cpp / frontend.cpp?)
-	}
+	inGameLibraryClose();
 	interfaceShutDown();
 	shutdownGameGuide();
 
@@ -1387,6 +1425,7 @@ bool frontendShutdown()
 	ResearchRelease();
 
 	debug(LOG_TEXTURE, "=== frontendShutdown ===");
+	menuScene_Shutdown(); // drops its model references before the models go
 	modelShutdown();
 	pie_TexShutDown();
 	pie_TexInit(); // ready for restart
@@ -2015,6 +2054,8 @@ LoadingTask<> stageThreeInitialiseTask(ResourceLoadingController& controller)
 			co_return load_fail();
 		}
 	}
+	// The level's background work is done, so let the workers stop once they're idle
+	wz::stopIdleBackgroundWorkers();
 
 	co_return stageThreeInitialiseSync() ? load_ok() : load_fail();
 }
@@ -2044,7 +2085,6 @@ bool stageThreeShutDown()
 
 	specStatsViewShutdown();
 
-	challengesUp = false;
 	challengeActive = false;
 	challengeFileName = "";
 	resetInGameHostQuit();

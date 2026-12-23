@@ -26,6 +26,7 @@
 #include "lib/framework/math_ext.h"
 #include "lib/framework/frameresource.h"
 #include "lib/framework/object_list_iteration.h"
+#include "lib/framework/wzapp.h"
 #include "lib/exceptionhandler/dumpinfo.h"
 
 #include <AL/al.h>
@@ -38,8 +39,11 @@
 #include "lib/framework/physfs_ext.h"
 #include <string.h>
 #include <math.h>
+#include <atomic>
 #include <limits>
 #include <list>
+#include <utility>
+#include <vector>
 
 #include "tracklib.h"
 #include "audio.h"
@@ -53,6 +57,8 @@
 static ALuint current_queue_sample = -1;
 
 static bool openal_initialized = false;
+// AL_EXT_float32: music streams decode to float buffers, so peaks beyond full scale reach OpenAL's mix
+static bool floatBuffersSupported = false;
 static const size_t bufferSize = 16 * 1024;
 static const unsigned int buffer_count = 32;
 
@@ -72,6 +78,15 @@ struct AUDIO_STREAM
 
 static std::list<AUDIO_SAMPLE *> active_samples;
 
+// Samples play on a pool of sources made at start-up. Once all are in use, a louder sample takes the source of the
+// quietest non-looping 3D one.
+static const size_t DEFAULT_SOURCES = 256;	// when the device doesn't report its limit
+static const size_t STREAM_SOURCES = 4;	// left out of the pool, for music and voice streams
+static std::vector<ALuint> pooledSources;
+static std::vector<ALuint> freeSources;
+
+static Vector3f listenerPos(0.f, 0.f, 0.f);
+
 /* actives openAL-Sources */
 static std::list<AUDIO_STREAM *> active_streams;
 
@@ -89,6 +104,217 @@ typedef ALCboolean (*LPALCRESETDEVICESOFT)(ALCdevice *device, const ALCint *attr
 static LPALCGETSTRINGISOFT alcGetStringiSOFT = nullptr;
 static LPALCRESETDEVICESOFT alcResetDeviceSOFT = nullptr;
 #endif
+// The HRTF setting last asked for (ALC_HRTF_SOFT), to keep when the device is reopened. -1 if none.
+static ALCint hrtfSettingAsked = -1;
+
+// Reopening the device when its output is gone (ex. headphones unplugged, or a USB headset removed), which otherwise
+// leaves the game silent: ALC_EXT_disconnect reports it, and ALC_SOFT_reopen_device (OpenAL Soft 1.22+) moves the device
+// to the current default output, keeping its contexts and sources
+#if !defined(ALC_CONNECTED)
+# define ALC_CONNECTED 0x313
+#endif
+typedef ALCboolean (*WZ_LPALCREOPENDEVICESOFT)(ALCdevice *device, const ALCchar *deviceName, const ALCint *attribs);
+static WZ_LPALCREOPENDEVICESOFT alcReopenDeviceSOFT_func = nullptr;
+static bool deviceReportsDisconnect = false;
+static bool deviceDisconnected = false;
+static uint32_t lastDeviceCheckTicks = 0;
+
+// Following a new default output (ex. a headset plugged in while the speakers still work): ALC_SOFT_system_events
+// (OpenAL Soft 1.24+) reports it, on a system thread. Only needed on Windows: WASAPI keeps a device on the output it
+// opened, while PulseAudio, PipeWire and CoreAudio move a default output's stream to the new default themselves.
+#if !defined(ALC_EVENT_TYPE_DEFAULT_DEVICE_CHANGED_SOFT)
+# define ALC_PLAYBACK_DEVICE_SOFT 0x19D4
+# define ALC_EVENT_TYPE_DEFAULT_DEVICE_CHANGED_SOFT 0x19D6
+# define ALC_EVENT_SUPPORTED_SOFT 0x19D9
+#endif
+typedef void (*WZ_ALCEVENTPROCTYPESOFT)(ALCenum eventType, ALCenum deviceType, ALCdevice *device, ALCsizei length, const ALCchar *message, void *userParam);
+typedef ALCenum (*WZ_LPALCEVENTISSUPPORTEDSOFT)(ALCenum eventType, ALCenum deviceType);
+typedef ALCboolean (*WZ_LPALCEVENTCONTROLSOFT)(ALCsizei count, const ALCenum *events, ALCboolean enable);
+typedef void (*WZ_LPALCEVENTCALLBACKSOFT)(WZ_ALCEVENTPROCTYPESOFT callback, void *userParam);
+static WZ_LPALCEVENTCONTROLSOFT alcEventControlSOFT_func = nullptr;
+static WZ_LPALCEVENTCALLBACKSOFT alcEventCallbackSOFT_func = nullptr;
+static const ALCenum defaultOutputChangedEvent = ALC_EVENT_TYPE_DEFAULT_DEVICE_CHANGED_SOFT;
+static std::atomic<bool> defaultOutputChanged(false);
+
+#if defined(_WIN32)
+static void sound_SystemEventCallback(ALCenum eventType, ALCenum deviceType, ALCdevice * /*device*/, ALCsizei /*length*/, const ALCchar * /*message*/, void * /*userParam*/)
+{
+	// (AL and ALC functions may not be called here)
+	if (eventType == ALC_EVENT_TYPE_DEFAULT_DEVICE_CHANGED_SOFT && deviceType == ALC_PLAYBACK_DEVICE_SOFT)
+	{
+		defaultOutputChanged = true;
+	}
+}
+#endif
+
+static void sound_FollowDefaultOutput(ALCdevice *dev)
+{
+	defaultOutputChanged = false;
+	alcEventControlSOFT_func = nullptr;
+	alcEventCallbackSOFT_func = nullptr;
+#if defined(_WIN32)
+	if (alcReopenDeviceSOFT_func == nullptr || alcIsExtensionPresent(dev, "ALC_SOFT_system_events") != ALC_TRUE)
+	{
+		return;
+	}
+	auto isSupported = (WZ_LPALCEVENTISSUPPORTEDSOFT)alcGetProcAddress(dev, "alcEventIsSupportedSOFT");
+	auto control = (WZ_LPALCEVENTCONTROLSOFT)alcGetProcAddress(dev, "alcEventControlSOFT");
+	auto callback = (WZ_LPALCEVENTCALLBACKSOFT)alcGetProcAddress(dev, "alcEventCallbackSOFT");
+	if (!isSupported || !control || !callback || isSupported(defaultOutputChangedEvent, ALC_PLAYBACK_DEVICE_SOFT) != ALC_EVENT_SUPPORTED_SOFT)
+	{
+		return;
+	}
+	callback(sound_SystemEventCallback, nullptr);
+	if (control(1, &defaultOutputChangedEvent, ALC_TRUE) != ALC_TRUE)
+	{
+		callback(nullptr, nullptr);
+		alcGetError(nullptr);
+		return;
+	}
+	alcEventControlSOFT_func = control;
+	alcEventCallbackSOFT_func = callback;
+	debug(LOG_SOUND, "Following the default audio output");
+#else
+	(void)dev;
+#endif
+}
+
+static void sound_StopFollowingDefaultOutput()
+{
+	if (alcEventControlSOFT_func && alcEventCallbackSOFT_func)
+	{
+		alcEventControlSOFT_func(1, &defaultOutputChangedEvent, ALC_FALSE);
+		alcEventCallbackSOFT_func(nullptr, nullptr);
+	}
+	alcEventControlSOFT_func = nullptr;
+	alcEventCallbackSOFT_func = nullptr;
+}
+
+static void sound_CreateSourcePool()
+{
+#if defined(__EMSCRIPTEN__)
+	// (It reports no limit)
+	const size_t deviceSources = DEFAULT_SOURCES;
+#else
+	ALCint monoSources = 0;
+	ALCint stereoSources = 0;
+	alcGetIntegerv(device, ALC_MONO_SOURCES, 1, &monoSources);
+	alcGetIntegerv(device, ALC_STEREO_SOURCES, 1, &stereoSources);
+	sound_GetContextError(device);
+	size_t deviceSources = static_cast<size_t>(std::max(monoSources, 0));
+	deviceSources += static_cast<size_t>(std::max(stereoSources, 0));
+	if (deviceSources == 0)
+	{
+		deviceSources = DEFAULT_SOURCES;
+	}
+#endif
+
+	std::vector<ALuint> sources;
+	alGetError();
+	while (sources.size() < deviceSources)
+	{
+		ALuint source;
+		alGenSources(1, &source);
+		if (alGetError() != AL_NO_ERROR)
+		{
+			break;
+		}
+		sources.push_back(source);
+	}
+
+	const size_t streamSources = std::min(STREAM_SOURCES, sources.size() / 2);
+	alDeleteSources(static_cast<ALsizei>(streamSources), sources.data() + sources.size() - streamSources);
+	sound_GetError();
+	sources.resize(sources.size() - streamSources);
+
+	pooledSources = sources;
+	freeSources = std::move(sources);
+	debug(LOG_SOUND, "%zu sources for samples", pooledSources.size());
+}
+
+static void sound_DeleteSourcePool()
+{
+	alDeleteSources(static_cast<ALsizei>(pooledSources.size()), pooledSources.data());
+	sound_GetError();
+	pooledSources.clear();
+	freeSources.clear();
+}
+
+/// The 3D sample's gain at the listener's position.
+static float sound_Gain3D(const AUDIO_SAMPLE *psSample)
+{
+	const float dX = psSample->x - listenerPos.x;
+	const float dY = psSample->y - listenerPos.y;
+	const float dZ = psSample->z - listenerPos.z;
+	const float distance = sqrtf(dX * dX + dY * dY + dZ * dZ);
+	const float gain = (1.0f - (distance * ATTENUATION_FACTOR)) * psSample->fVol * sfx3d_volume;
+	return clip(gain, 0.0f, 1.0f);
+}
+
+#if !defined(__EMSCRIPTEN__)
+static AUDIO_SAMPLE *sound_QuietestStealableSample()
+{
+	AUDIO_SAMPLE *quietest = nullptr;
+	for (AUDIO_SAMPLE *sample : active_samples)
+	{
+		if (sample->is3d && sample->iSample != (ALuint)AL_INVALID && !sound_TrackLooped(sample->iTrack)
+			&& (quietest == nullptr || sample->fGain < quietest->fGain))
+		{
+			quietest = sample;
+		}
+	}
+	return quietest;
+}
+#endif
+
+/// Gives the sample a source from the pool, or from a quieter sample if none is free. False if there is none to be
+/// had.
+static bool sound_TakeSource(AUDIO_SAMPLE *psSample, float gain)
+{
+	if (freeSources.empty())
+	{
+#if defined(__EMSCRIPTEN__)
+		// (Web Audio stops a source without fading it out, so stealing it would click)
+		(void)gain;
+		return false;
+#else
+		AUDIO_SAMPLE *quietest = sound_QuietestStealableSample();
+		if (quietest == nullptr || quietest->fGain >= gain)
+		{
+			return false;
+		}
+		// (sound_Update() then finishes the quietest sample)
+		alGetError();
+		alSourceStop(quietest->iSample);
+		sound_GetError();
+		psSample->iSample = std::exchange(quietest->iSample, AL_INVALID);
+		return true;
+#endif
+	}
+
+	psSample->iSample = freeSources.back();
+	freeSources.pop_back();
+	return true;
+}
+
+static void sound_ReturnSource(AUDIO_SAMPLE *psSample)
+{
+	if (psSample->iSample == (ALuint)AL_INVALID)
+	{
+		return;
+	}
+	alGetError();
+	alSourceStop(psSample->iSample);
+	alSourcei(psSample->iSample, AL_BUFFER, AL_NONE);
+	alSourcei(psSample->iSample, AL_LOOPING, AL_FALSE);
+	alSourcei(psSample->iSample, AL_SOURCE_RELATIVE, AL_FALSE);
+	sound_GetError();
+	if (current_queue_sample == psSample->iSample)
+	{
+		current_queue_sample = AL_INVALID;
+	}
+	freeSources.push_back(std::exchange(psSample->iSample, AL_INVALID));
+}
 
 ALCint HRTFModeToALCint(HRTFMode mode)
 {
@@ -173,6 +399,16 @@ bool sound_InitLibrary(HRTFMode hrtf)
 	alcGetStringiSOFT = (LPALCGETSTRINGISOFT)alcGetProcAddress(device, "alcGetStringiSOFT");
 	alcResetDeviceSOFT = (LPALCRESETDEVICESOFT)alcGetProcAddress(device, "alcResetDeviceSOFT");
 #endif
+	hrtfSettingAsked = -1;
+	deviceReportsDisconnect = alcIsExtensionPresent(device, "ALC_EXT_disconnect") == ALC_TRUE;
+	alcReopenDeviceSOFT_func = nullptr;
+	if (alcIsExtensionPresent(device, "ALC_SOFT_reopen_device") == ALC_TRUE)
+	{
+		alcReopenDeviceSOFT_func = (WZ_LPALCREOPENDEVICESOFT)alcGetProcAddress(device, "alcReopenDeviceSOFT");
+	}
+	deviceDisconnected = false;
+	lastDeviceCheckTicks = wzGetTicks();
+	sound_FollowDefaultOutput(device);
 
 
 	// Print current device name and add it to dump info
@@ -238,6 +474,9 @@ bool sound_InitLibrary(HRTFMode hrtf)
 	debug(LOG_SOUND, "%s", buf);
 
 	openal_initialized = true;
+#if defined(AL_EXT_float32)
+	floatBuffersSupported = (alIsExtensionPresent("AL_EXT_float32") == AL_TRUE);
+#endif
 
 #if defined(ALC_SOFT_HRTF)
 	if(alcIsExtensionPresent(device, "ALC_SOFT_HRTF"))
@@ -305,6 +544,9 @@ bool sound_InitLibrary(HRTFMode hrtf)
 	alListenerfv(AL_ORIENTATION, listenerOri);
 	alDistanceModel(AL_NONE);
 	sound_GetError();
+	listenerPos = Vector3f(0.f, 0.f, 0.f);
+
+	sound_CreateSourcePool();
 
 	return true;
 }
@@ -349,6 +591,7 @@ bool sound_SetHRTFMode(HRTFMode mode)
 				debug(LOG_ERROR, "Failed to reset device: %s\n", alcGetString(device, alcGetError(device)));
 				return false;
 			}
+			hrtfSettingAsked = hrtfSetting;
 			return true;
 		}
 		else
@@ -379,6 +622,10 @@ void sound_ShutdownLibrary(void)
 
 	alcGetError(device);	// clear error codes
 
+	sound_StopFollowingDefaultOutput();
+
+	sound_DeleteSourcePool();
+
 	/* On Linux since this caused some versions of OpenAL to hang on exit. - Per */
 	debug(LOG_SOUND, "make default context NULL");
 	alcMakeContextCurrent(nullptr);
@@ -405,12 +652,7 @@ void sound_ShutdownLibrary(void)
 static void sound_DestroyIteratedSample(typename std::list<AUDIO_SAMPLE*>::iterator it)
 {
 	AUDIO_SAMPLE* sample = *it;
-	// If an OpenAL source is associated with this sample, release it
-	if (sample->iSample != (ALuint)AL_INVALID)
-	{
-		alDeleteSources(1, &sample->iSample);
-		sound_GetError();
-	}
+	sound_ReturnSource(sample);
 
 	// Do the cleanup of this sample
 	sound_FinishedCallback(sample);
@@ -427,6 +669,54 @@ unsigned int sound_GetActiveSamplesCount()
 	return static_cast<unsigned int>(active_samples.size());
 }
 
+// Reopens the device on the current default output once its output is gone, or the default output changed (checked
+// every second)
+static void sound_ReopenDeviceIfNeeded()
+{
+	if ((!deviceReportsDisconnect && alcEventControlSOFT_func == nullptr) || wzGetTicks() - lastDeviceCheckTicks < 1000)
+	{
+		return;
+	}
+	lastDeviceCheckTicks = wzGetTicks();
+
+	const bool defaultChanged = defaultOutputChanged.exchange(false);
+	ALCint connected = ALC_TRUE;
+	if (deviceReportsDisconnect)
+	{
+		alcGetIntegerv(device, ALC_CONNECTED, 1, &connected);
+	}
+	if (connected == ALC_TRUE && !defaultChanged)
+	{
+		return;
+	}
+	if (connected != ALC_TRUE && !deviceDisconnected)
+	{
+		deviceDisconnected = true;
+		debug(LOG_INFO, "The audio device was disconnected%s", (alcReopenDeviceSOFT_func) ? "" : " (and OpenAL can't reopen it)");
+	}
+	if (defaultChanged)
+	{
+		debug(LOG_INFO, "The default audio output changed");
+	}
+	if (alcReopenDeviceSOFT_func == nullptr)
+	{
+		return;
+	}
+	// (Tried again every second, until an output is available)
+#if defined(ALC_SOFT_HRTF)
+	const ALCint hrtfAttrs[] = { ALC_HRTF_SOFT, hrtfSettingAsked, 0 };
+	const ALCint *attrs = (hrtfSettingAsked != -1) ? hrtfAttrs : nullptr;
+#else
+	const ALCint *attrs = nullptr;
+#endif
+	if (alcReopenDeviceSOFT_func(device, nullptr, attrs))
+	{
+		deviceDisconnected = false;
+		debug(LOG_INFO, "Reopened the audio device: %s", alcGetString(device, ALC_DEVICE_SPECIFIER));
+	}
+	alcGetError(device); // (clear it: a failed reopen is retried)
+}
+
 /* gets called in audio.cpp: audio_update(), which gets called in renderLoop() */
 void sound_Update()
 {
@@ -435,6 +725,8 @@ void sound_Update()
 	{
 		return;
 	}
+
+	sound_ReopenDeviceIfNeeded();
 
 	// Update all streaming audio
 	sound_UpdateStreams();
@@ -445,6 +737,13 @@ void sound_Update()
 		ALfloat gain;
 
 		AUDIO_SAMPLE* sample = *sampleIt;
+
+		// (Its source was taken by a louder sample)
+		if (sample->iSample == (ALuint)AL_INVALID)
+		{
+			sound_DestroyIteratedSample(sampleIt);
+			return IterationResult::CONTINUE_ITERATION;
+		}
 
 		// query what the gain is for this sample
 		alGetSourcef(sample->iSample, AL_GAIN, &gain);
@@ -729,7 +1028,6 @@ bool sound_Play2DSample(TRACK *psTrack, AUDIO_SAMPLE *psSample, bool bQueued)
 {
 	ALfloat zero[3] = { 0.0, 0.0, 0.0 };
 	ALfloat volume;
-	ALint error;
 
 	if (sfx_volume == 0.0)
 	{
@@ -745,19 +1043,11 @@ bool sound_Play2DSample(TRACK *psTrack, AUDIO_SAMPLE *psSample, bool bQueued)
 		return false;
 	}
 
-	// Clear error codes
-	alGetError();
-
-	alGenSources(1, &(psSample->iSample));
-
-	error = sound_GetError();
-	if (error != AL_NO_ERROR)
+	psSample->is3d = false;
+	psSample->fGain = volume;
+	if (!sound_TakeSource(psSample, std::numeric_limits<float>::max()))
 	{
-		/* FIXME: We run out of OpenAL sources very quickly, so we
-		 * should handle the case where we've ran out of them.
-		 * Currently we don't do this, causing some unpleasant side
-		 * effects, e.g. crashing...
-		 */
+		return false;
 	}
 
 	alSourcef(psSample->iSample, AL_PITCH, 1.0f);
@@ -770,7 +1060,6 @@ bool sound_Play2DSample(TRACK *psTrack, AUDIO_SAMPLE *psSample, bool bQueued)
 
 	// NOTE: this is only useful for debugging.
 #ifdef DEBUG
-	psSample->is3d = false;
 	psSample->isLooping = sound_TrackLooped(psSample->iTrack) ? AL_TRUE : AL_FALSE;
 	memcpy(psSample->filename, psTrack->fileName, strlen(psTrack->fileName));
 	psSample->filename[strlen(psTrack->fileName)] = '\0';
@@ -801,7 +1090,6 @@ bool sound_Play3DSample(TRACK *psTrack, AUDIO_SAMPLE *psSample)
 {
 	ALfloat zero[3] = { 0.0, 0.0, 0.0 };
 	ALfloat volume;
-	ALint error;
 
 	if (sfx3d_volume == 0.0)
 	{
@@ -816,19 +1104,11 @@ bool sound_Play3DSample(TRACK *psTrack, AUDIO_SAMPLE *psSample)
 	{
 		return false;
 	}
-	// Clear error codes
-	alGetError();
 
-	alGenSources(1, &(psSample->iSample));
-
-	error = sound_GetError();
-	if (error != AL_NO_ERROR)
+	psSample->is3d = true;
+	if (!sound_TakeSource(psSample, sound_Gain3D(psSample)))
 	{
-		/* FIXME: We run out of OpenAL sources very quickly, so we
-		 * should handle the case where we've ran out of them.
-		 * Currently we don't do this, causing some unpleasant side
-		 * effects, e.g. crashing...
-		 */
+		return false;
 	}
 
 #if defined(WZ_OS_UNIX) && !defined(WZ_OS_MAC)
@@ -846,7 +1126,6 @@ bool sound_Play3DSample(TRACK *psTrack, AUDIO_SAMPLE *psSample)
 
 	// NOTE: this is only useful for debugging.
 #ifdef DEBUG
-	psSample->is3d = true;
 	psSample->isLooping = sound_TrackLooped(psSample->iTrack) ? AL_TRUE : AL_FALSE;
 	memcpy(psSample->filename, psTrack->fileName, strlen(psTrack->fileName));
 	psSample->filename[strlen(psTrack->fileName)] = '\0';
@@ -868,14 +1147,22 @@ bool sound_Play3DSample(TRACK *psTrack, AUDIO_SAMPLE *psSample)
 static int sound_fillNBuffers(ALuint* alBuffersIds, WZDecoder* decoder, size_t n, size_t buffSize)
 {
 	ASSERT_OR_RETURN(-1, n <= static_cast<size_t>(std::numeric_limits<int>::max()), "number of buffers (%zu) exceeds int::max", n);
-	static uint8_t *pcm = (uint8_t*) malloc(buffSize);
+	// (twice the size for float samples, so a buffer holds as long a stretch either way)
+	static uint8_t *pcm = (uint8_t*) malloc(buffSize * 2);
 	if (!pcm)
 	{
-		debug(LOG_ERROR, "can't allocate buff of size %zu", buffSize);
+		debug(LOG_ERROR, "can't allocate buff of size %zu", buffSize * 2);
 		return -1;
 	}
 	// Determine PCM data format
 	ALenum format = (decoder->channels() == 1) ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16;
+#if defined(AL_EXT_float32)
+	if (decoder->floatSamples())
+	{
+		format = (decoder->channels() == 1) ? AL_FORMAT_MONO_FLOAT32 : AL_FORMAT_STEREO_FLOAT32;
+		buffSize *= 2;
+	}
+#endif
 	int i = 0;
 	const int i_max = static_cast<int>(n);
 	for (; i < i_max; ++i)
@@ -944,7 +1231,12 @@ AUDIO_STREAM *sound_PlayStream(const char* fileName, bool bufferEntireStream,
 	}
 	else if (len > 5 && (strncasecmp(fileName + len - 5, ".opus", 5) == 0))
 	{
-		decoder = WZOpusDecoder::fromFilename(fileName, bufferEntireStream);
+		WZOpusDecoder *opusDecoder = WZOpusDecoder::fromFilename(fileName, bufferEntireStream);
+		if (opusDecoder)
+		{
+			opusDecoder->setFloatSamples(floatBuffersSupported);
+		}
+		decoder = opusDecoder;
 	}
 	if (!decoder)
 	{
@@ -1338,6 +1630,7 @@ void sound_StopSample(AUDIO_SAMPLE *psSample)
 
 void sound_SetPlayerPos(Vector3f pos)
 {
+	listenerPos = pos;
 	alListener3f(AL_POSITION, pos.x, pos.y, pos.z);
 	sound_GetError();
 }
@@ -1384,47 +1677,18 @@ void sound_SetPlayerOrientationVector(Vector3f forward, Vector3f up)
 //
 void sound_SetObjectPosition(AUDIO_SAMPLE *psSample)
 {
-	//~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-	// coordinates
-	float	listenerX, listenerY, listenerZ, dX, dY, dZ;
-
-	// calculation results
-	float	distance, gain;
-	//~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-	// only set it when we have a valid sample
-	if (!psSample)
+	// only set it when we have a valid sample (that still has a source)
+	if (!psSample || psSample->iSample == (ALuint)AL_INVALID)
 	{
 		return;
 	}
+	psSample->fGain = sound_Gain3D(psSample);
 	alGetError();
-	// compute distance
-	alGetListener3f(AL_POSITION, &listenerX, &listenerY, &listenerZ);
-	sound_GetError();
-	dX = psSample->x  - listenerX; // distances on all axis
-	dY = psSample->y - listenerY;
-	dZ = psSample->z - listenerZ;
-	distance = sqrtf(dX * dX + dY * dY + dZ * dZ); // Pythagorean theorem
-
-	// compute gain
-	gain = (1.0f - (distance * ATTENUATION_FACTOR)) * psSample->fVol * sfx3d_volume;
-	// max volume
-	if (gain > 1.0f)
-	{
-		gain = 1.0f;
-	}
-	if (gain < 0.0f)
-	{
-		// this sample can't be heard right now
-		gain = 0.0f;
-	}
-	alSourcef(psSample->iSample, AL_GAIN, gain);
+	alSourcef(psSample->iSample, AL_GAIN, psSample->fGain);
 
 	// the alSource3i variant would be better, if it wouldn't provide linker errors however
 	alSource3f(psSample->iSample, AL_POSITION, (float)psSample->x, (float)psSample->y, (float)psSample->z);
 	sound_GetError();
-
-	return;
 }
 
 //*
@@ -1464,12 +1728,7 @@ bool sound_SampleIsFinished(AUDIO_SAMPLE *psSample)
 		return false;
 	}
 
-	if (psSample->iSample != (ALuint)AL_INVALID)
-	{
-		alDeleteSources(1, &(psSample->iSample));
-		sound_GetError();
-		psSample->iSample = AL_INVALID;
-	}
+	sound_ReturnSource(psSample);
 
 	return true;
 }

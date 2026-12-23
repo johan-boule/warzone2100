@@ -24,9 +24,13 @@
 
 #include "netplay.h"
 
+#include <nlohmann/json_fwd.hpp>
+
 
 std::string NETreplaySaveStart(std::string const& subdir, ReplayOptionsHandler const &optionsHandler, int maxReplaysSaved, bool appendPlayerToFilename = false);
 bool NETreplaySaveStop(ReplayOptionsHandler const &optionsHandler);
+/// The replay file the game is saving (or saved last), in the write directory (empty when none)
+std::string const &NETreplaySaveFilename();
 void NETreplaySaveNetMessage(NetMessage const *message, uint8_t player);
 
 bool NETreplayLoadStart(std::string const &filename, ReplayOptionsHandler& optionsHandler, uint32_t& output_replayFormatVer);
@@ -35,5 +39,9 @@ bool NETreplayLoadStop();
 /// Right after NETreplayLoadNetMessage() has read the REPLAY_ENDED message: read the end-of-game info that follows it
 /// (written by NETreplaySaveStop). False if it is missing or can't be read.
 bool NETreplayLoadEndInfo(uint32_t &gameTimeElapsed);
+
+/// Reads only the JSON settings preamble of a replay file (no embedded map data or net messages, and
+/// independent of any replay being loaded).
+bool NETreplayLoadSettingsPreamble(std::string const &filename, nlohmann::json &output);
 
 #endif // _NETREPLAY_H

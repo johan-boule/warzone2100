@@ -32,6 +32,7 @@
 #include <time.h>
 #include "string_ext.h"
 #include "wzapp.h"
+#include "background_tasks.h"
 #include <map>
 #include <string>
 // On Fedora 40, GCC 14 produces false-positive warnings for -Walloc-zero
@@ -637,7 +638,17 @@ void _debugFromGfxCallback(int line, code_part part, const char *function, const
 	{
 		if (part == LOG_FATAL)
 		{
-			debugDisplayFatalErrorMsgBox(pStartOutputLineContents);
+			if (wz::isBackgroundWorkerThread())
+			{
+				// Dialogs (and the window mode change) belong to the main thread
+				wzAsyncExecOnMainThread([outputLogLine = std::string(pStartOutputLineContents)]() {
+					debugDisplayFatalErrorMsgBox(outputLogLine.c_str());
+				});
+			}
+			else
+			{
+				debugDisplayFatalErrorMsgBox(pStartOutputLineContents);
+			}
 		}
 	}
 }
@@ -754,6 +765,19 @@ void _debug(int line, code_part part, const char *function, const char *str, ...
 
 	}
 	useInputBuffer1 = !useInputBuffer1; // Swap buffers
+}
+
+void _wzAssertFailed(int line, const char *function, const char *location_description, const char *expr_string, const char *str, ...)
+{
+	// Formatted into a buffer of the size _debug() formats into, so the message truncates where it would there.
+	char message[MAX_LEN_LOG_LINE];
+	va_list ap;
+	va_start(ap, str);
+	vssprintf(message, str, ap);
+	va_end(ap);
+
+	_debug(line, LOG_INFO, function, "%s", message);
+	_debug(line, LOG_INFO, function, "Assert in Warzone: %s (%s), last script event: '%s'", location_description, expr_string, last_called_script_event);
 }
 
 void _debugBacktrace(code_part part)

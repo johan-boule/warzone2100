@@ -82,8 +82,11 @@
 #include <unordered_set>
 #include "lib/framework/file.h"
 #include <unordered_map>
+#include <map>
 #include <limits>
 #include <cmath>
+#include <algorithm>
+#include <vector>
 
 #if !defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 8
 #pragma GCC diagnostic push
@@ -98,6 +101,8 @@ MSVC_PRAGMA(warning( disable : 4191 )) // disable "warning C4191: 'type cast': u
 #include "quickjs.h"
 #include "quickjs-debugger.h"
 #include "quickjs-limitedcontext.h"
+#include "quickjs-objectlayout.h"
+#include "quickjs-serialization.h"
 MSVC_PRAGMA(warning( pop ))
 #if defined(__clang__) && defined(__clang_major__) && __clang_major__ >= 19
 #pragma clang diagnostic pop
@@ -199,26 +204,35 @@ struct JSToJsonContext
 // NOTES:
 // - Script globals are not expected to use property names beginning with "@@".
 //
-static const char* WZ_JSON_TAG_KEY    = "@@wztype"; // "class" / "object" / "array" / "ref" / "number"
+static const char* WZ_JSON_TAG_KEY    = "@@wztype"; // one of the tags below
 static const char* WZ_JSON_TAG_CLASS  = "class";
 static const char* WZ_JSON_TAG_OBJECT = "object";
 static const char* WZ_JSON_TAG_ARRAY  = "array";
+static const char* WZ_JSON_TAG_MAP    = "map";      // a Map (@@data = [[key, value], ...] in iteration order)
+static const char* WZ_JSON_TAG_SET    = "set";      // a Set (@@data = [value, ...] in iteration order)
+static const char* WZ_JSON_TAG_DATE   = "date";     // a Date (@@value = its time value)
 static const char* WZ_JSON_TAG_REF    = "ref";
 static const char* WZ_JSON_TAG_NUMBER = "number";   // a non-finite double (NaN / Infinity / -Infinity)
 static const char* WZ_JSON_TAG_UNDEF  = "undef";    // JS undefined (distinct from JSON null == JS null)
 static const char* WZ_JSON_ID_KEY     = "@@id";     // reference identity (int)
 static const char* WZ_JSON_CLASS_KEY  = "@@class";  // class name (string)
 static const char* WZ_JSON_DATA_KEY   = "@@data";   // own data properties (object) / elements (array)
-static const char* WZ_JSON_KIND_KEY   = "@@kind";   // on a "ref": type ("array", possibly others in the future). Absent = object.
+static const char* WZ_JSON_KIND_KEY   = "@@kind";   // on a "ref": "array" / "map" / "set" / "date" (absent = object)
 static const char* WZ_JSON_KIND_ARRAY = "array";
 static const char* WZ_JSON_VALUE_KEY  = "@@value";  // on a "number": "NaN" / "Infinity" / "-Infinity"
-static const char* WZ_JSON_PROPS_KEY  = "@@props";  // on an "array": named (non-index) own properties (object)
+static const char* WZ_JSON_PROPS_KEY  = "@@props";  // on an "array" / "map" / "set" / "date": named own properties (object)
 
 // NOTE ON SAVE FORMAT COMPATIBILITY:
 // - When tagging is enabled (the save / restore path), *every* object and array is wrapped in a tag object
 //   carrying an "@@id", so that shared references and cycles of any kind round-trip correctly.
 // - Older saves wrote bare objects and arrays with no tags - the loader detects the absence of "@@wztype"
 //   and falls back to the legacy plain-object / plain-array decoding, so old saves continue to load.
+// - Map / Set / Date ("map" / "set" / "date") also save their internal state,
+//   which does not live in own properties: the entries (in iteration order) and the time value.
+//   The quickjs-serialization extension reads and recreates it without calling any script-visible method.
+//   A subclass instance also carries "@@class".
+//   Map keys / Set values that can't be saved (Symbols, BigInts, functions) are left out, with a warning.
+//   Script state that may hold these tags is version 3 (see SCRIPTSTATE_VERSION in qtscript.cpp).
 
 // True if `key` is a canonical array index string ("0", "1", ... - no leading zeros, and
 // strictly less than 2^32-1, the max array index). Such keys are array *elements* (already
@@ -340,14 +354,15 @@ static bool isOwnAccessorProperty(JSContext* ctx, JSValue obj, JSAtom atom)
 }
 
 // If `value` is an instance of a built-in exotic type (Map/Set/Date/RegExp/typed array/...),
-// this function returns its constructor name.
+// this function returns its constructor name (going by its prototype's `constructor`).
 //
-// Such objects currently serialize to an essentially empty object (i.e. their contents are lost)
+// Apart from Map / Set / Date (see the "map" / "set" / "date" tags),
+// such objects currently serialize to an essentially empty object (their contents are lost)
 // because their internal state does not live in own properties, and specialized handling would be
 // required to round-trip them properly.
 //
 // Returns empty for plain objects and script-defined classes (which are handled separately).
-// Used purely to emit a diagnostic for script authors.
+// Used purely to emit diagnostics for script authors.
 static std::string getBuiltinExoticClassName(JSToJsonContext& c, JSValue value)
 {
 	JSContext* ctx = c.ctx;
@@ -408,7 +423,41 @@ private:
 
 bool QuickJS_EnumerateObjectProperties(JSContext *ctx, JSValue obj, const std::function<void (const char *key, JSAtom& atom)>& func, bool enumerableOnly = true); // forward-declare
 
+// Returns the tag (also the "@@kind" of a reference) of a built-in kind whose internal state is saved, or nullptr
+static const char* serializableBuiltinKindTag(JSBuiltinObjectKind kind)
+{
+	switch (kind)
+	{
+		case JS_BUILTIN_OBJECT_KIND_MAP: return WZ_JSON_TAG_MAP;
+		case JS_BUILTIN_OBJECT_KIND_SET: return WZ_JSON_TAG_SET;
+		case JS_BUILTIN_OBJECT_KIND_DATE: return WZ_JSON_TAG_DATE;
+		default: return nullptr;
+	}
+}
+
+static JSBuiltinObjectKind serializableBuiltinKindFromTag(const std::string& tag)
+{
+	if (tag == WZ_JSON_TAG_MAP) { return JS_BUILTIN_OBJECT_KIND_MAP; }
+	if (tag == WZ_JSON_TAG_SET) { return JS_BUILTIN_OBJECT_KIND_SET; }
+	if (tag == WZ_JSON_TAG_DATE) { return JS_BUILTIN_OBJECT_KIND_DATE; }
+	return JS_BUILTIN_OBJECT_KIND_OTHER;
+}
+
+// The name of the constructor of a built-in kind whose internal state is saved
+static const char* serializableBuiltinKindConstructorName(JSBuiltinObjectKind kind)
+{
+	switch (kind)
+	{
+		case JS_BUILTIN_OBJECT_KIND_MAP: return "Map";
+		case JS_BUILTIN_OBJECT_KIND_SET: return "Set";
+		case JS_BUILTIN_OBJECT_KIND_DATE: return "Date";
+		default: return "";
+	}
+}
+
 class quickjs_scripting_instance;
+static void QuickJS_FreeLiteralAtoms(JSContext *ctx);
+static void QuickJS_FreeObjectLayouts(JSContext *ctx);
 static std::map<JSContext*, quickjs_scripting_instance *> engineToInstanceMap;
 
 static void QJSRuntimeFree_LeakHandler_Error(const char* msg)
@@ -475,6 +524,8 @@ public:
 	virtual ~quickjs_scripting_instance()
 	{
 		engineToInstanceMap.erase(ctx);
+		QuickJS_FreeObjectLayouts(ctx);
+		QuickJS_FreeLiteralAtoms(ctx);
 
 		debug(LOG_INFO, "Destroying [%d]:%s/%s", player(), scriptPath().c_str(), scriptName().c_str());
 
@@ -1133,6 +1184,54 @@ static JSValue resolveClassPrototype(JSContext* ctx, const std::string& classNam
 
 JSValue mapJsonToQuickJSValueWithContext(JsonToJSContext& c, const nlohmann::ordered_json& instance, uint8_t prop_flags); // forward-declare
 
+// Creates an empty Map / Set, or an invalid Date, with the built-in prototype
+// (for a "map" / "set" / "date" definition, or the placeholder of a forward reference to one)
+static JSValue newEmptySerializableBuiltinObject(JSContext* ctx, JSBuiltinObjectKind kind)
+{
+	if (kind == JS_BUILTIN_OBJECT_KIND_DATE)
+	{
+		return JS_NewDate(ctx, std::numeric_limits<double>::quiet_NaN());
+	}
+	return JS_NewMapOrSet(ctx, kind);
+}
+
+// Whether a forward reference's placeholder `obj` has the internal type a definition tagged `tag` creates
+// (an array, a Map / Set / Date, or an ordinary object for "object" / "class")
+static bool placeholderMatchesTaggedDefinition(JSContext* ctx, JSValueConst obj, const std::string& tag)
+{
+	const bool isArray = WZ_QJS_IsArray(ctx, obj) != 0;
+	const JSBuiltinObjectKind kind = JS_GetBuiltinObjectKind(obj);
+	if (tag == WZ_JSON_TAG_ARRAY) { return isArray; }
+	if (tag == WZ_JSON_TAG_OBJECT || tag == WZ_JSON_TAG_CLASS) { return !isArray && kind == JS_BUILTIN_OBJECT_KIND_OTHER; }
+	return !isArray && kind != JS_BUILTIN_OBJECT_KIND_OTHER && kind == serializableBuiltinKindFromTag(tag);
+}
+
+// Returns (a new reference to) the object that a definition tagged `tag`, with reference id `id` (or -1), populates.
+// That is the placeholder an earlier forward reference created, or else a new object from `create`, registered under `id` before the caller decodes its contents.
+// A placeholder of the wrong internal type (only in a malformed save) stays with its holders, and the definition gets a new object.
+// Returns JS_EXCEPTION (with the exception pending) if `create` fails.
+static JSValue takePlaceholderOrCreate(JsonToJSContext& c, int id, const std::string& tag, const std::function<JSValue()>& create)
+{
+	JSContext* ctx = c.ctx;
+	auto existing = (id >= 0) ? c.idMap.find(id) : c.idMap.end();
+	if (existing != c.idMap.end())
+	{
+		if (placeholderMatchesTaggedDefinition(ctx, existing->second, tag))
+		{
+			return JS_DupValue(ctx, existing->second);
+		}
+		debug(LOG_ERROR, "Reference @@id %d does not match the kind of its definition (\"%s\") while restoring globals", id, tag.c_str());
+		JS_FreeValue(ctx, existing->second);
+		c.idMap.erase(existing);
+	}
+	JSValue obj = create();
+	if (!JS_IsException(obj) && id >= 0)
+	{
+		c.idMap[id] = JS_DupValue(ctx, obj);
+	}
+	return obj;
+}
+
 static void populateObjectProperties(JsonToJSContext& c, JSValue obj, const nlohmann::ordered_json& obj_json, uint8_t prop_flags)
 {
 	for (auto it = obj_json.begin(); it != obj_json.end(); ++it)
@@ -1142,10 +1241,90 @@ static void populateObjectProperties(JsonToJSContext& c, JSValue obj, const nloh
 	}
 }
 
+// Decodes a "map" / "set" / "date" tagged value (`kind`) with reference id `id` (or -1)
+static JSValue restoreSerializableBuiltinObject(JsonToJSContext& c, const nlohmann::ordered_json& instance, JSBuiltinObjectKind kind, int id, uint8_t prop_flags)
+{
+	JSContext* ctx = c.ctx;
+	const char* typeName = serializableBuiltinKindConstructorName(kind);
+
+	JSValue obj = takePlaceholderOrCreate(c, id, serializableBuiltinKindTag(kind), [ctx, kind]() { return newEmptySerializableBuiltinObject(ctx, kind); });
+	if (JS_IsException(obj))
+	{
+		debug(LOG_ERROR, "Failed to create a %s while restoring globals: %s", typeName, QuickJS_DumpError(ctx).c_str());
+		return JS_UNDEFINED;
+	}
+
+	// A subclass instance gets its class prototype back (its constructor is not run)
+	auto classIt = instance.find(WZ_JSON_CLASS_KEY);
+	if (classIt != instance.end() && classIt->is_string())
+	{
+		const std::string className = classIt->get<std::string>();
+		JSValue proto = resolveClassPrototype(ctx, className);
+		if (!JS_IsUninitialized(proto))
+		{
+			JS_SetPrototype(ctx, obj, proto);
+			JS_FreeValue(ctx, proto);
+		}
+		else
+		{
+			debug(LOG_SCRIPT, "Could not resolve class \"%s\" while restoring globals; restoring as a plain %s", className.c_str(), typeName);
+		}
+	}
+
+	if (kind == JS_BUILTIN_OBJECT_KIND_DATE)
+	{
+		// A number, or a "number"-tagged NaN for an invalid date (anything else is treated as NaN)
+		double timeValue = std::numeric_limits<double>::quiet_NaN();
+		auto valueIt = instance.find(WZ_JSON_VALUE_KEY);
+		if (valueIt != instance.end() && valueIt->is_number())
+		{
+			timeValue = valueIt->get<double>();
+		}
+		if (JS_SetDateTimeValue(ctx, obj, timeValue) != 0)
+		{
+			JS_FreeValue(ctx, JS_GetException(ctx)); // (can't happen, obj is a Date)
+		}
+	}
+	else
+	{
+		// The entries are in iteration order, which adding them in order recreates
+		const bool isMap = (kind == JS_BUILTIN_OBJECT_KIND_MAP);
+		auto dataIt = instance.find(WZ_JSON_DATA_KEY);
+		if (dataIt != instance.end() && dataIt->is_array())
+		{
+			for (const auto& item : *dataIt)
+			{
+				if (isMap && !(item.is_array() && item.size() == 2))
+				{
+					debug(LOG_ERROR, "Skipping a malformed Map entry while restoring globals");
+					continue;
+				}
+				JSValue key = mapJsonToQuickJSValueWithContext(c, isMap ? item.at(0) : item, prop_flags);
+				JSValue value = isMap ? mapJsonToQuickJSValueWithContext(c, item.at(1), prop_flags) : JS_UNDEFINED;
+				if (JS_MapOrSetAdd(ctx, obj, key, value) != 0)
+				{
+					debug(LOG_ERROR, "Failed to restore a %s entry: %s", typeName, QuickJS_DumpError(ctx).c_str());
+				}
+				JS_FreeValue(ctx, key);
+				JS_FreeValue(ctx, value);
+			}
+		}
+	}
+
+	// Own properties a script attached
+	auto propsIt = instance.find(WZ_JSON_PROPS_KEY);
+	if (propsIt != instance.end() && propsIt->is_object())
+	{
+		populateObjectProperties(c, obj, *propsIt, prop_flags);
+	}
+
+	return obj;
+}
+
 // Like mapJsonToQuickJSValue, but additionally decodes the tagged wrappers emitted by
-// wz_qjs_to_json on the save path (class instances, plain objects, arrays and shared
-// references). JSON values without an "@@wztype" tag are decoded the legacy way, so older
-// saves (which wrote bare objects/arrays) continue to load.
+// wz_qjs_to_json on the save path (class instances, plain objects, arrays, Maps, Sets, Dates,
+// shared references, and non-finite numbers / undefined). JSON values without an "@@wztype" tag
+// are decoded the legacy way, so older saves (which wrote bare objects/arrays) continue to load.
 JSValue mapJsonToQuickJSValueWithContext(JsonToJSContext& c, const nlohmann::ordered_json& instance, uint8_t prop_flags)
 {
 	JSContext* ctx = c.ctx;
@@ -1186,16 +1365,41 @@ JSValue mapJsonToQuickJSValueWithContext(JsonToJSContext& c, const nlohmann::ord
 				{
 					return JS_DupValue(ctx, found->second);
 				}
-				// Forward reference: create a placeholder of the correct kind that the
-				// matching definition will populate in-place later, so all holders share one
-				// identity. The kind comes from @@kind ("array"; possibly others later). An
-				// absent @@kind means a plain object.
+				// Forward reference: create a placeholder of the correct kind that the matching
+				// definition will populate in-place later, so all holders share one identity.
+				// The kind comes from @@kind ("array" / "map" / "set" / "date"), and an absent
+				// @@kind means a plain object (or a class instance).
 				std::string refKind;
 				auto kindIt = instance.find(WZ_JSON_KIND_KEY);
 				if (kindIt != instance.end() && kindIt->is_string()) { refKind = kindIt->get<std::string>(); }
-				JSValue placeholder = (refKind == WZ_JSON_KIND_ARRAY) ? JS_NewArray(ctx) : JS_NewObject(ctx);
+				JSValue placeholder = JS_UNDEFINED;
+				const JSBuiltinObjectKind refBuiltinKind = serializableBuiltinKindFromTag(refKind);
+				if (refKind == WZ_JSON_KIND_ARRAY)
+				{
+					placeholder = JS_NewArray(ctx);
+				}
+				else if (refBuiltinKind != JS_BUILTIN_OBJECT_KIND_OTHER)
+				{
+					// (an object's internal type can't change when its definition populates it later)
+					placeholder = newEmptySerializableBuiltinObject(ctx, refBuiltinKind);
+				}
+				else
+				{
+					placeholder = JS_NewObject(ctx);
+				}
+				if (JS_IsException(placeholder))
+				{
+					debug(LOG_ERROR, "Failed to create a placeholder while restoring globals: %s", QuickJS_DumpError(ctx).c_str());
+					return JS_UNDEFINED;
+				}
 				if (id >= 0) { c.idMap[id] = JS_DupValue(ctx, placeholder); }
 				return placeholder;
+			}
+
+			const JSBuiltinObjectKind builtinKind = serializableBuiltinKindFromTag(tag);
+			if (builtinKind != JS_BUILTIN_OBJECT_KIND_OTHER)
+			{
+				return restoreSerializableBuiltinObject(c, instance, builtinKind, id, prop_flags);
 			}
 
 			if (tag == WZ_JSON_TAG_CLASS || tag == WZ_JSON_TAG_OBJECT || tag == WZ_JSON_TAG_ARRAY)
@@ -1204,16 +1408,11 @@ JSValue mapJsonToQuickJSValueWithContext(JsonToJSContext& c, const nlohmann::ord
 
 				// Re-use a placeholder created by an earlier forward reference (if any), so
 				// every reference ends up pointing at the same object.
-				JSValue obj;
-				auto existing = (id >= 0) ? c.idMap.find(id) : c.idMap.end();
-				if (existing != c.idMap.end())
+				JSValue obj = takePlaceholderOrCreate(c, id, tag, [ctx, isArray]() { return isArray ? JS_NewArray(ctx) : JS_NewObject(ctx); });
+				if (JS_IsException(obj))
 				{
-					obj = JS_DupValue(ctx, existing->second);
-				}
-				else
-				{
-					obj = isArray ? JS_NewArray(ctx) : JS_NewObject(ctx);
-					if (id >= 0) { c.idMap[id] = JS_DupValue(ctx, obj); }
+					debug(LOG_ERROR, "Failed to create an object while restoring globals: %s", QuickJS_DumpError(ctx).c_str());
+					return JS_UNDEFINED;
 				}
 
 				if (tag == WZ_JSON_TAG_CLASS)
@@ -1309,13 +1508,277 @@ JSValue convMax(const BASE_OBJECT *psObj, JSContext *ctx);
 JSValue convTemplate(const DROID_TEMPLATE *psTemplate, JSContext *ctx);
 JSValue convResearch(const RESEARCH *psResearch, JSContext *ctx, int player);
 
-static int QuickJS_DefinePropertyValue(JSContext *ctx, JSValueConst this_obj, const char* prop, JSValue val, int flags)
+/// For a property name that isn't a string literal (see QuickJS_DefinePropertyValue below).
+static int QuickJS_DefinePropertyValueDyn(JSContext *ctx, JSValueConst this_obj, const char* prop, JSValue val, int flags)
 {
 	JSAtom prop_name = JS_NewAtom(ctx, prop);
 	ASSERT_OR_RETURN(-1, prop_name != JS_ATOM_NULL, "Failed to create atom: %s", prop);
 	int ret = JS_DefinePropertyValue(ctx, this_obj, prop_name, val, flags);
 	JS_FreeAtom(ctx, prop_name);
 	return ret;
+}
+
+/// Atoms for the string literal property names game objects are converted with, per context, keyed by the
+/// literal's address (a literal's address and contents never change). Main thread only (as engineToInstanceMap).
+static std::unordered_map<JSContext *, std::unordered_map<const char *, JSAtom>> literalAtomCache;
+static JSContext *literalAtomCacheLastCtx = nullptr;
+static std::unordered_map<const char *, JSAtom> *literalAtomCacheLast = nullptr;  // (references to elements survive a rehash)
+
+static JSAtom QuickJS_LiteralAtom(JSContext *ctx, const char *literal)
+{
+	if (ctx != literalAtomCacheLastCtx)
+	{
+		literalAtomCacheLast = &literalAtomCache[ctx];
+		literalAtomCacheLastCtx = ctx;
+	}
+	auto it = literalAtomCacheLast->find(literal);
+	if (it != literalAtomCacheLast->end())
+	{
+		return it->second;
+	}
+	JSAtom atom = JS_NewAtom(ctx, literal);
+	if (atom != JS_ATOM_NULL)
+	{
+		literalAtomCacheLast->emplace(literal, atom);
+	}
+	return atom;
+}
+
+/// Frees the cached atoms of a context, before the context goes.
+static void QuickJS_FreeLiteralAtoms(JSContext *ctx)
+{
+	auto it = literalAtomCache.find(ctx);
+	if (it != literalAtomCache.end())
+	{
+		for (const auto &entry : it->second)
+		{
+			JS_FreeAtom(ctx, entry.second);
+		}
+		literalAtomCache.erase(it);
+	}
+	if (literalAtomCacheLastCtx == ctx)
+	{
+		literalAtomCacheLastCtx = nullptr;
+		literalAtomCacheLast = nullptr;
+	}
+}
+
+/// The function behind QuickJS_DefinePropertyValue().
+template <size_t N>
+static int QuickJS_DefinePropertyValueLiteral(JSContext *ctx, JSValueConst this_obj, const char (&prop)[N], JSValue val, int flags)
+{
+	JSAtom prop_name = QuickJS_LiteralAtom(ctx, prop);
+	if (prop_name == JS_ATOM_NULL)
+	{
+		JS_FreeValue(ctx, val);
+		ASSERT_OR_RETURN(-1, false, "Failed to create atom: %s", prop);
+	}
+	return JS_DefinePropertyValue(ctx, this_obj, prop_name, val, flags);
+}
+
+/// Takes only a string literal for the name, whose atom is cached (`"" prop` compiles for nothing else).
+/// Use QuickJS_DefinePropertyValueDyn() for any other name.
+#define QuickJS_DefinePropertyValue(ctx, this_obj, prop, val, flags) \
+	QuickJS_DefinePropertyValueLiteral(ctx, this_obj, "" prop, val, flags)
+
+/// The JSObjectLayout for each list of property names and flags a ScriptObjectBuilder has built, per context.
+/// Main thread only.
+struct ScriptObjectLayoutEntry
+{
+	std::vector<const char *> names;   // string literals, compared by address
+	std::vector<int> flags;
+	JSObjectLayout *layout = nullptr;  // nullptr if it could not be created
+};
+static std::unordered_map<JSContext *, std::vector<ScriptObjectLayoutEntry>> objectLayoutCache;
+static JSContext *objectLayoutCacheLastCtx = nullptr;
+static std::vector<ScriptObjectLayoutEntry> *objectLayoutCacheLast = nullptr;  // (references to elements survive a rehash)
+
+/// The layout for this list of properties, created on first use (nullptr if it can't be created).
+static JSObjectLayout *QuickJS_GetObjectLayout(JSContext *ctx, const char *const *names, const int *flags, int count)
+{
+	if (ctx != objectLayoutCacheLastCtx)
+	{
+		objectLayoutCacheLast = &objectLayoutCache[ctx];
+		objectLayoutCacheLastCtx = ctx;
+	}
+	for (const auto &entry : *objectLayoutCacheLast)
+	{
+		if (entry.names.size() == static_cast<size_t>(count)
+		    && std::equal(names, names + count, entry.names.begin())
+		    && std::equal(flags, flags + count, entry.flags.begin()))
+		{
+			return entry.layout;
+		}
+	}
+
+	ScriptObjectLayoutEntry entry;
+	entry.names.assign(names, names + count);
+	entry.flags.assign(flags, flags + count);
+	std::vector<JSAtom> atoms;
+	atoms.reserve(static_cast<size_t>(count));
+	for (int i = 0; i < count; ++i)
+	{
+		atoms.push_back(QuickJS_LiteralAtom(ctx, names[i]));  // (JS_NewObjectLayout rejects JS_ATOM_NULL)
+	}
+	entry.layout = JS_NewObjectLayout(ctx, atoms.data(), entry.flags.data(), count);
+	if (entry.layout == nullptr)
+	{
+		debug(LOG_ERROR, "Failed to create a script object layout (%d properties, the first is \"%s\"): %s",
+		      count, (count > 0) ? names[0] : "", QuickJS_DumpError(ctx).c_str());
+	}
+	objectLayoutCacheLast->push_back(std::move(entry));
+	return objectLayoutCacheLast->back().layout;
+}
+
+/// Frees the cached object layouts of a context, before the context goes.
+static void QuickJS_FreeObjectLayouts(JSContext *ctx)
+{
+	auto it = objectLayoutCache.find(ctx);
+	if (it != objectLayoutCache.end())
+	{
+		for (const auto &entry : it->second)
+		{
+			JS_FreeObjectLayout(ctx, entry.layout);
+		}
+		objectLayoutCache.erase(it);
+	}
+	if (objectLayoutCacheLastCtx == ctx)
+	{
+		objectLayoutCacheLastCtx = nullptr;
+		objectLayoutCacheLast = nullptr;
+	}
+}
+
+/// Collects the properties of a script object (names, flags and values, in order) and creates the object from the JSObjectLayout for that list.
+/// The object is the same as one built by QuickJS_DefinePropertyValue() calls in the same order.
+class ScriptObjectBuilder
+{
+public:
+	static constexpr int MaxProperties = 48;
+
+	explicit ScriptObjectBuilder(JSContext *ctx)
+		: ctx(ctx)
+	{ }
+	~ScriptObjectBuilder()
+	{
+		for (int i = 0; i < count; ++i)
+		{
+			JS_FreeValue(ctx, values[i]);
+		}
+		JS_FreeValue(ctx, fallbackObj);
+	}
+	ScriptObjectBuilder(const ScriptObjectBuilder &) = delete;
+	ScriptObjectBuilder &operator=(const ScriptObjectBuilder &) = delete;
+
+	JSContext *context() const { return ctx; }
+
+	/// The function behind QuickJS_AddProperty(). Takes ownership of val.
+	void addLiteral(const char *literal, JSValue val, int propFlags)
+	{
+		if (usingFallback)
+		{
+			defineOnFallback(literal, val, propFlags);
+			return;
+		}
+		if (count == MaxProperties)
+		{
+			startFallback();
+			defineOnFallback(literal, val, propFlags);
+			return;
+		}
+		names[count] = literal;
+		flags[count] = propFlags;
+		values[count] = val;
+		++count;
+	}
+
+	/// Creates the object, leaving the builder empty.
+	JSValue build()
+	{
+		if (!usingFallback)
+		{
+			JSObjectLayout *layout = QuickJS_GetObjectLayout(ctx, names, flags, count);
+			if (layout != nullptr)
+			{
+				int numValues = count;
+				count = 0; // (JS_NewObjectFromLayout takes ownership of the values, even if it fails)
+				return JS_NewObjectFromLayout(ctx, layout, numValues, values);
+			}
+			startFallback();
+		}
+		JSValue result = fallbackObj;
+		fallbackObj = JS_UNINITIALIZED;
+		usingFallback = false;
+		return result;
+	}
+
+private:
+	/// Defines the properties one by one on an ordinary object instead
+	/// (past MaxProperties, or if there is no layout).
+	void startFallback()
+	{
+		usingFallback = true;
+		fallbackObj = JS_NewObject(ctx);
+		for (int i = 0; i < count; ++i)
+		{
+			defineOnFallback(names[i], values[i], flags[i]);
+		}
+		count = 0;
+	}
+
+	void defineOnFallback(const char *literal, JSValue val, int propFlags)
+	{
+		JSAtom prop_name = QuickJS_LiteralAtom(ctx, literal);
+		if (prop_name == JS_ATOM_NULL)
+		{
+			JS_FreeValue(ctx, val);
+			ASSERT_OR_RETURN(, false, "Failed to create atom: %s", literal);
+		}
+		JS_DefinePropertyValue(ctx, fallbackObj, prop_name, val, propFlags);
+	}
+
+	JSContext *ctx;
+	bool usingFallback = false;
+	JSValue fallbackObj = JS_UNINITIALIZED;
+	int count = 0;
+	// only the first count elements of each are set
+	const char *names[MaxProperties];
+	int flags[MaxProperties];
+	JSValue values[MaxProperties];
+};
+
+/// Adds a property to a ScriptObjectBuilder. The name must be a string literal (as for QuickJS_DefinePropertyValue).
+#define QuickJS_AddProperty(builder, prop, val, flags) \
+	(builder).addLiteral("" prop, val, flags)
+
+/// The properties every game object has (see convObj).
+static void addBaseObjectProperties(ScriptObjectBuilder &value, const BASE_OBJECT *psObj)
+{
+	JSContext *ctx = value.context();
+	QuickJS_AddProperty(value, "id", JS_NewUint32(ctx, psObj->id), 0);
+	QuickJS_AddProperty(value, "x", JS_NewInt32(ctx, map_coord(psObj->pos.x)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "y", JS_NewInt32(ctx, map_coord(psObj->pos.y)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "z", JS_NewInt32(ctx, map_coord(psObj->pos.z)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "player", JS_NewUint32(ctx, psObj->player), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "armour", JS_NewInt32(ctx, objArmour(psObj, WC_KINETIC)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "thermal", JS_NewInt32(ctx, objArmour(psObj, WC_HEAT)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "type", JS_NewInt32(ctx, psObj->type), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "selected", JS_NewUint32(ctx, psObj->selected), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "name", JS_NewString(ctx, objInfo(psObj)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "born", JS_NewUint32(ctx, psObj->born), JS_PROP_ENUMERABLE);
+	scripting_engine::GROUPMAP *psMap = scripting_engine::instance().getGroupMap(engineToInstanceMap.at(ctx));
+	bool hasGroup = false;
+	int group = 0;
+	if (psMap != nullptr)
+	{
+		const auto groupIt = psMap->map().find(psObj);
+		if (groupIt != psMap->map().end())
+		{
+			hasGroup = true;
+			group = groupIt->second;
+		}
+	}
+	QuickJS_AddProperty(value, "group", hasGroup ? JS_NewInt32(ctx, group) : JS_NULL, JS_PROP_ENUMERABLE);
 }
 
 //;; ## Research
@@ -1399,18 +1862,19 @@ JSValue convStructure(const STRUCTURE *psStruct, JSContext *ctx)
 			range = MAX(proj_GetLongRange(*psWeap, psStruct->player), range);
 		}
 	}
-	JSValue value = convObj(psStruct, ctx);
-	QuickJS_DefinePropertyValue(ctx, value, "isCB", JS_NewBool(ctx, structCBSensor(psStruct)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "isSensor", JS_NewBool(ctx, structStandardSensor(psStruct)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "canHitAir", JS_NewBool(ctx, aa), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "canHitGround", JS_NewBool(ctx, ga), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "hasIndirect", JS_NewBool(ctx, indirect), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "isRadarDetector", JS_NewBool(ctx, objRadarDetector(psStruct)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "range", JS_NewInt32(ctx, range), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "status", JS_NewInt32(ctx, (int)psStruct->status), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "health", JS_NewInt32(ctx, 100 * psStruct->body / MAX(1, psStruct->structureBody())), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "cost", JS_NewInt32(ctx, psStruct->pStructureType->powerToBuild), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "direction", JS_NewInt32(ctx, static_cast<int32_t>(UNDEG(psStruct->rot.direction))), JS_PROP_ENUMERABLE);
+	ScriptObjectBuilder value(ctx);
+	addBaseObjectProperties(value, psStruct);
+	QuickJS_AddProperty(value, "isCB", JS_NewBool(ctx, structCBSensor(psStruct)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "isSensor", JS_NewBool(ctx, structStandardSensor(psStruct)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "canHitAir", JS_NewBool(ctx, aa), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "canHitGround", JS_NewBool(ctx, ga), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "hasIndirect", JS_NewBool(ctx, indirect), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "isRadarDetector", JS_NewBool(ctx, objRadarDetector(psStruct)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "range", JS_NewInt32(ctx, range), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "status", JS_NewInt32(ctx, (int)psStruct->status), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "health", JS_NewInt32(ctx, 100 * psStruct->body / MAX(1, psStruct->structureBody())), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "cost", JS_NewInt32(ctx, psStruct->pStructureType->powerToBuild), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "direction", JS_NewInt32(ctx, static_cast<int32_t>(UNDEG(psStruct->rot.direction))), JS_PROP_ENUMERABLE);
 	int stattype = 0;
 	switch (psStruct->pStructureType->type) // don't bleed our source insanities into the scripting world
 	{
@@ -1427,31 +1891,25 @@ JSValue convStructure(const STRUCTURE *psStruct, JSContext *ctx)
 		stattype = (int)psStruct->pStructureType->type;
 		break;
 	}
-	QuickJS_DefinePropertyValue(ctx, value, "stattype", JS_NewInt32(ctx, stattype), JS_PROP_ENUMERABLE);
-	if (psStruct->pStructureType->type == REF_FACTORY || psStruct->pStructureType->type == REF_CYBORG_FACTORY
+	QuickJS_AddProperty(value, "stattype", JS_NewInt32(ctx, stattype), JS_PROP_ENUMERABLE);
+	const bool hasModules = psStruct->pStructureType->type == REF_FACTORY || psStruct->pStructureType->type == REF_CYBORG_FACTORY
 	    || psStruct->pStructureType->type == REF_VTOL_FACTORY
 	    || psStruct->pStructureType->type == REF_RESEARCH
-	    || psStruct->pStructureType->type == REF_POWER_GEN)
-	{
-		QuickJS_DefinePropertyValue(ctx, value, "modules", JS_NewUint32(ctx, psStruct->capacity), JS_PROP_ENUMERABLE);
-	}
-	else
-	{
-		QuickJS_DefinePropertyValue(ctx, value, "modules", JS_NULL, JS_PROP_ENUMERABLE);
-	}
+	    || psStruct->pStructureType->type == REF_POWER_GEN;
+	QuickJS_AddProperty(value, "modules", hasModules ? JS_NewUint32(ctx, psStruct->capacity) : JS_NULL, JS_PROP_ENUMERABLE);
 	JSValue weaponlist = JS_NewArray(ctx);
 	for (int j = 0; j < psStruct->numWeaps; j++)
 	{
-		JSValue weapon = JS_NewObject(ctx);
+		ScriptObjectBuilder weapon(ctx);
 		const WEAPON_STATS *psStats = psStruct->getWeaponStats(j);
-		QuickJS_DefinePropertyValue(ctx, weapon, "fullname", JS_NewString(ctx, psStats->name.toUtf8().c_str()), JS_PROP_ENUMERABLE);
-		QuickJS_DefinePropertyValue(ctx, weapon, "name", JS_NewString(ctx, psStats->id.toUtf8().c_str()), JS_PROP_ENUMERABLE); // will be changed to contain full name
-		QuickJS_DefinePropertyValue(ctx, weapon, "id", JS_NewString(ctx, psStats->id.toUtf8().c_str()), JS_PROP_ENUMERABLE);
-		QuickJS_DefinePropertyValue(ctx, weapon, "lastFired", JS_NewUint32(ctx, psStruct->asWeaps[j].lastFired), JS_PROP_ENUMERABLE);
-		JS_DefinePropertyValueUint32(ctx, weaponlist, j, weapon, JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(weapon, "fullname", JS_NewString(ctx, psStats->name.toUtf8().c_str()), JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(weapon, "name", JS_NewString(ctx, psStats->id.toUtf8().c_str()), JS_PROP_ENUMERABLE); // will be changed to contain full name
+		QuickJS_AddProperty(weapon, "id", JS_NewString(ctx, psStats->id.toUtf8().c_str()), JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(weapon, "lastFired", JS_NewUint32(ctx, psStruct->asWeaps[j].lastFired), JS_PROP_ENUMERABLE);
+		JS_DefinePropertyValueUint32(ctx, weaponlist, j, weapon.build(), JS_PROP_ENUMERABLE);
 	}
-	QuickJS_DefinePropertyValue(ctx, value, "weapons", weaponlist, JS_PROP_ENUMERABLE);
-	return value;
+	QuickJS_AddProperty(value, "weapons", weaponlist, JS_PROP_ENUMERABLE);
+	return value.build();
 }
 
 //;; ## Feature
@@ -1465,12 +1923,13 @@ JSValue convStructure(const STRUCTURE *psStruct, JSContext *ctx)
 //;;
 JSValue convFeature(const FEATURE *psFeature, JSContext *ctx)
 {
-	JSValue value = convObj(psFeature, ctx);
+	ScriptObjectBuilder value(ctx);
+	addBaseObjectProperties(value, psFeature);
 	const FEATURE_STATS *psStats = psFeature->psStats;
-	QuickJS_DefinePropertyValue(ctx, value, "health", JS_NewUint32(ctx, 100 * psStats->body / MAX(1, psFeature->body)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "damageable", JS_NewBool(ctx, psStats->damageable), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "stattype", JS_NewInt32(ctx, psStats->subType), JS_PROP_ENUMERABLE);
-	return value;
+	QuickJS_AddProperty(value, "health", JS_NewUint32(ctx, 100 * psStats->body / MAX(1, psFeature->body)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "damageable", JS_NewBool(ctx, psStats->damageable), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "stattype", JS_NewInt32(ctx, psStats->subType), JS_PROP_ENUMERABLE);
+	return value.build();
 }
 
 //;; ## Droid
@@ -1557,19 +2016,13 @@ JSValue convDroid(const DROID *psDroid, JSContext *ctx)
 		}
 	}
 	DROID_TYPE type = psDroid->droidType;
-	JSValue value = convObj(psDroid, ctx);
-	QuickJS_DefinePropertyValue(ctx, value, "action", JS_NewInt32(ctx, (int)psDroid->action), JS_PROP_ENUMERABLE);
-	if (range >= 0)
-	{
-		QuickJS_DefinePropertyValue(ctx, value, "range", JS_NewInt32(ctx, range), JS_PROP_ENUMERABLE);
-	}
-	else
-	{
-		QuickJS_DefinePropertyValue(ctx, value, "range", JS_NULL, JS_PROP_ENUMERABLE);
-	}
-	QuickJS_DefinePropertyValue(ctx, value, "order", JS_NewInt32(ctx, (int)psDroid->order.type), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "cost", JS_NewUint32(ctx, calcDroidPower(psDroid)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "hasIndirect", JS_NewBool(ctx, indirect), JS_PROP_ENUMERABLE);
+	ScriptObjectBuilder value(ctx);
+	addBaseObjectProperties(value, psDroid);
+	QuickJS_AddProperty(value, "action", JS_NewInt32(ctx, (int)psDroid->action), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "range", (range >= 0) ? JS_NewInt32(ctx, range) : JS_NULL, JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "order", JS_NewInt32(ctx, (int)psDroid->order.type), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "cost", JS_NewUint32(ctx, calcDroidPower(psDroid)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "hasIndirect", JS_NewBool(ctx, indirect), JS_PROP_ENUMERABLE);
 	switch (psDroid->droidType) // hide some engine craziness
 	{
 	case DROID_CYBORG_CONSTRUCT:
@@ -1583,44 +2036,44 @@ JSValue convDroid(const DROID *psDroid, JSContext *ctx)
 	default:
 		break;
 	}
-	QuickJS_DefinePropertyValue(ctx, value, "bodySize", JS_NewInt32(ctx, psBodyStats->size), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "bodySize", JS_NewInt32(ctx, psBodyStats->size), JS_PROP_ENUMERABLE);
 	if (psDroid->isTransporter())
 	{
-		QuickJS_DefinePropertyValue(ctx, value, "cargoCapacity", JS_NewInt32(ctx, TRANSPORTER_CAPACITY), JS_PROP_ENUMERABLE);
-		QuickJS_DefinePropertyValue(ctx, value, "cargoLeft", JS_NewInt32(ctx, calcRemainingCapacity(psDroid)), JS_PROP_ENUMERABLE);
-		QuickJS_DefinePropertyValue(ctx, value, "cargoCount", JS_NewUint32(ctx, psDroid->psGroup != nullptr? psDroid->psGroup->getNumMembers() : 0), JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(value, "cargoCapacity", JS_NewInt32(ctx, TRANSPORTER_CAPACITY), JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(value, "cargoLeft", JS_NewInt32(ctx, calcRemainingCapacity(psDroid)), JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(value, "cargoCount", JS_NewUint32(ctx, psDroid->psGroup != nullptr? psDroid->psGroup->getNumMembers() : 0), JS_PROP_ENUMERABLE);
 	}
-	QuickJS_DefinePropertyValue(ctx, value, "isRadarDetector", JS_NewBool(ctx, objRadarDetector(psDroid)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "isCB", JS_NewBool(ctx, cbSensorDroid(psDroid)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "isSensor", JS_NewBool(ctx, standardSensorDroid(psDroid)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "canHitAir", JS_NewBool(ctx, aa), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "canHitGround", JS_NewBool(ctx, ga), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "isVTOL", JS_NewBool(ctx, psDroid->isVtol()), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "isFlying", JS_NewBool(ctx, psDroid->isFlying()), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "droidType", JS_NewInt32(ctx, (int)type), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "experience", JS_NewFloat64(ctx, (double)psDroid->experience / 65536.0), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "health", JS_NewFloat64(ctx, 100.0 / (double)psDroid->originalBody * (double)psDroid->body), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "isRadarDetector", JS_NewBool(ctx, objRadarDetector(psDroid)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "isCB", JS_NewBool(ctx, cbSensorDroid(psDroid)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "isSensor", JS_NewBool(ctx, standardSensorDroid(psDroid)), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "canHitAir", JS_NewBool(ctx, aa), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "canHitGround", JS_NewBool(ctx, ga), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "isVTOL", JS_NewBool(ctx, psDroid->isVtol()), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "isFlying", JS_NewBool(ctx, psDroid->isFlying()), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "droidType", JS_NewInt32(ctx, (int)type), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "experience", JS_NewFloat64(ctx, (double)psDroid->experience / 65536.0), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "health", JS_NewFloat64(ctx, 100.0 / (double)psDroid->originalBody * (double)psDroid->body), JS_PROP_ENUMERABLE);
 
-	QuickJS_DefinePropertyValue(ctx, value, "body", JS_NewString(ctx, psDroid->getBodyStats()->id.toUtf8().c_str()), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "propulsion", JS_NewString(ctx, psDroid->getPropulsionStats()->id.toUtf8().c_str()), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "armed", JS_NewFloat64(ctx, 0.0), JS_PROP_ENUMERABLE); // deprecated!
+	QuickJS_AddProperty(value, "body", JS_NewString(ctx, psDroid->getBodyStats()->id.toUtf8().c_str()), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "propulsion", JS_NewString(ctx, psDroid->getPropulsionStats()->id.toUtf8().c_str()), JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "armed", JS_NewFloat64(ctx, 0.0), JS_PROP_ENUMERABLE); // deprecated!
 
 	JSValue weaponlist = JS_NewArray(ctx);
 	for (int j = 0; j < psDroid->numWeaps; j++)
 	{
 		int armed = droidReloadBar(psDroid, &psDroid->asWeaps[j], j);
-		JSValue weapon = JS_NewObject(ctx);
+		ScriptObjectBuilder weapon(ctx);
 		const WEAPON_STATS *psStats = psDroid->getWeaponStats(j);
-		QuickJS_DefinePropertyValue(ctx, weapon, "fullname", JS_NewString(ctx, psStats->name.toUtf8().c_str()), JS_PROP_ENUMERABLE);
-		QuickJS_DefinePropertyValue(ctx, weapon, "name", JS_NewString(ctx, psStats->id.toUtf8().c_str()), JS_PROP_ENUMERABLE); // will be changed to contain full name
-		QuickJS_DefinePropertyValue(ctx, weapon, "id", JS_NewString(ctx, psStats->id.toUtf8().c_str()), JS_PROP_ENUMERABLE);
-		QuickJS_DefinePropertyValue(ctx, weapon, "lastFired", JS_NewUint32(ctx, psDroid->asWeaps[j].lastFired), JS_PROP_ENUMERABLE);
-		QuickJS_DefinePropertyValue(ctx, weapon, "armed", JS_NewInt32(ctx, armed), JS_PROP_ENUMERABLE);
-		JS_DefinePropertyValueUint32(ctx, weaponlist, j, weapon, JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(weapon, "fullname", JS_NewString(ctx, psStats->name.toUtf8().c_str()), JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(weapon, "name", JS_NewString(ctx, psStats->id.toUtf8().c_str()), JS_PROP_ENUMERABLE); // will be changed to contain full name
+		QuickJS_AddProperty(weapon, "id", JS_NewString(ctx, psStats->id.toUtf8().c_str()), JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(weapon, "lastFired", JS_NewUint32(ctx, psDroid->asWeaps[j].lastFired), JS_PROP_ENUMERABLE);
+		QuickJS_AddProperty(weapon, "armed", JS_NewInt32(ctx, armed), JS_PROP_ENUMERABLE);
+		JS_DefinePropertyValueUint32(ctx, weaponlist, j, weapon.build(), JS_PROP_ENUMERABLE);
 	}
-	QuickJS_DefinePropertyValue(ctx, value, "weapons", weaponlist, JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "cargoSize", JS_NewInt32(ctx, transporterSpaceRequired(psDroid)), JS_PROP_ENUMERABLE);
-	return value;
+	QuickJS_AddProperty(value, "weapons", weaponlist, JS_PROP_ENUMERABLE);
+	QuickJS_AddProperty(value, "cargoSize", JS_NewInt32(ctx, transporterSpaceRequired(psDroid)), JS_PROP_ENUMERABLE);
+	return value.build();
 }
 
 //;; ## Base Object
@@ -1645,30 +2098,10 @@ JSValue convDroid(const DROID *psDroid, JSContext *ctx)
 //;;
 JSValue convObj(const BASE_OBJECT *psObj, JSContext *ctx)
 {
-	JSValue value = JS_NewObject(ctx);
-	ASSERT_OR_RETURN(value, psObj, "No object for conversion");
-	QuickJS_DefinePropertyValue(ctx, value, "id", JS_NewUint32(ctx, psObj->id), 0);
-	QuickJS_DefinePropertyValue(ctx, value, "x", JS_NewInt32(ctx, map_coord(psObj->pos.x)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "y", JS_NewInt32(ctx, map_coord(psObj->pos.y)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "z", JS_NewInt32(ctx, map_coord(psObj->pos.z)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "player", JS_NewUint32(ctx, psObj->player), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "armour", JS_NewInt32(ctx, objArmour(psObj, WC_KINETIC)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "thermal", JS_NewInt32(ctx, objArmour(psObj, WC_HEAT)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "type", JS_NewInt32(ctx, psObj->type), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "selected", JS_NewUint32(ctx, psObj->selected), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "name", JS_NewString(ctx, objInfo(psObj)), JS_PROP_ENUMERABLE);
-	QuickJS_DefinePropertyValue(ctx, value, "born", JS_NewUint32(ctx, psObj->born), JS_PROP_ENUMERABLE);
-	scripting_engine::GROUPMAP *psMap = scripting_engine::instance().getGroupMap(engineToInstanceMap.at(ctx));
-	if (psMap != nullptr && psMap->map().count(psObj) > 0) // FIXME:
-	{
-		int group = psMap->map().at(psObj); // FIXME:
-		QuickJS_DefinePropertyValue(ctx, value, "group", JS_NewInt32(ctx, group), JS_PROP_ENUMERABLE);
-	}
-	else
-	{
-		QuickJS_DefinePropertyValue(ctx, value, "group", JS_NULL, JS_PROP_ENUMERABLE);
-	}
-	return value;
+	ASSERT_OR_RETURN(JS_NewObject(ctx), psObj, "No object for conversion");
+	ScriptObjectBuilder value(ctx);
+	addBaseObjectProperties(value, psObj);
+	return value.build();
 }
 
 //;; ## Template
@@ -2319,6 +2752,48 @@ static JSValue callFunction(JSContext *ctx, const std::string &function, std::ve
 					std::string label = JSValueToStdString(ctx, argv[idx++]);
 					return wzapi::object_request(label);
 				}
+			}
+		};
+
+		template<>
+		struct unbox<wzapi::objective_options>
+		{
+			wzapi::objective_options operator()(size_t& idx, JSContext *ctx, int argc, JSValueConst *argv, const char *function)
+			{
+				wzapi::objective_options options;
+				if (argc <= idx)
+					return options;
+				JSValueConst value = argv[idx++];
+				if (!JS_IsObject(value))
+					return options;
+				const auto property = [ctx, value](const char *name, auto &&read) {
+					JSValue prop = JS_GetPropertyStr(ctx, value, name);
+					if (!JS_IsUndefined(prop) && !JS_IsNull(prop))
+					{
+						read(prop);
+					}
+					JS_FreeValue(ctx, prop);
+				};
+				property("state", [&](JSValueConst v) { options.state = JSValueToStdString(ctx, v); });
+				property("primary", [&](JSValueConst v) { options.primary = JS_ToBool(ctx, v) != 0; });
+				property("marker", [&](JSValueConst v) { options.marker = JSValueToStdString(ctx, v); });
+				property("order", [&](JSValueConst v) { options.order = JSValueToInt32(ctx, v); });
+				property("player", [&](JSValueConst v) { options.player = JSValueToInt32(ctx, v); });
+				property("progress", [&](JSValueConst v) {
+					std::vector<int> progress;
+					uint64_t length = 0;
+					if (JS_IsArray(ctx, v) && QuickJS_GetArrayLength(ctx, v, length))
+					{
+						for (uint32_t i = 0; i < length; ++i)
+						{
+							JSValue item = JS_GetPropertyUint32(ctx, v, i);
+							progress.push_back(JSValueToInt32(ctx, item));
+							JS_FreeValue(ctx, item);
+						}
+					}
+					options.progress = progress;
+				});
+				return options;
 			}
 		};
 
@@ -3815,6 +4290,11 @@ IMPL_JS_FUNC(setReticuleFlash, wzapi::setReticuleFlash)
 IMPL_JS_FUNC(showInterface, wzapi::showInterface)
 IMPL_JS_FUNC(hideInterface, wzapi::hideInterface)
 IMPL_JS_FUNC(addGuideTopic, wzapi::addGuideTopic)
+IMPL_JS_FUNC(setObjective, wzapi::setObjective)
+IMPL_JS_FUNC(removeObjective, wzapi::removeObjective)
+IMPL_JS_FUNC(clearObjectives, wzapi::clearObjectives)
+IMPL_JS_FUNC(setObjectivesTitle, wzapi::setObjectivesTitle)
+IMPL_JS_FUNC(showObjectives, wzapi::showObjectives)
 
 //-- ## removeReticuleButton(buttonId)
 //--
@@ -4033,9 +4513,9 @@ JSValue constructUpgradesQuickJSValue(JSContext *ctx)
 						return JS_EXCEPTION;
 					}
 				}
-				QuickJS_DefinePropertyValue(ctx, entityBase, gameEntityName.c_str(), v, JS_PROP_ENUMERABLE);
+				QuickJS_DefinePropertyValueDyn(ctx, entityBase, gameEntityName.c_str(), v, JS_PROP_ENUMERABLE);
 			}
-			QuickJS_DefinePropertyValue(ctx, node, gameEntityClassName.c_str(), entityBase, JS_PROP_ENUMERABLE);
+			QuickJS_DefinePropertyValueDyn(ctx, node, gameEntityClassName.c_str(), entityBase, JS_PROP_ENUMERABLE);
 		}
 
 		// Finally
@@ -4219,6 +4699,11 @@ bool quickjs_scripting_instance::registerFunctions(const std::string& scriptName
 	JS_REGISTER_FUNC2(playSound, 1, 4); // WZAPI
 	JS_REGISTER_FUNC2(gameOverMessage, 1, 3); // WZAPI
 	JS_REGISTER_FUNC2(addGuideTopic, 1, 3); // WZAPI
+	JS_REGISTER_FUNC2(setObjective, 2, 3); // WZAPI
+	JS_REGISTER_FUNC2(removeObjective, 1, 2); // WZAPI
+	JS_REGISTER_FUNC2(clearObjectives, 0, 1); // WZAPI
+	JS_REGISTER_FUNC(setObjectivesTitle, 1); // WZAPI
+	JS_REGISTER_FUNC2(showObjectives, 0, 2); // WZAPI
 
 	// Global state manipulation -- not for use with skirmish AI (unless you want it to cheat, obviously)
 	JS_REGISTER_FUNC2(setStructureLimits, 2, 3); // WZAPI
@@ -4276,6 +4761,139 @@ bool quickjs_scripting_instance::registerFunctions(const std::string& scriptName
 	return true;
 }
 
+// Serializes the own data properties of `value` (string and symbol keys, enumerable or not, in order),
+// skipping accessor properties
+static OrderedJsonObjectBuilder collectOwnDataPropertiesForSave(JSToJsonContext& c, JSValue value)
+{
+	OrderedJsonObjectBuilder data;
+	QuickJS_EnumerateObjectProperties(c.ctx, value, [&c, value, &data](const char *key, JSAtom &atom) {
+		if (isOwnAccessorProperty(c.ctx, value, atom))
+		{
+			// can't serialize getter/setter closures
+			debug(LOG_SCRIPT, "Skipping own accessor property \"%s\" when saving script global: getter/setter closures cannot be serialized", key);
+			return;
+		}
+		JSValue jsVal = JS_GetProperty(c.ctx, value, atom);
+		auto free_jsVal = gsl::finally([&c, jsVal] { JS_FreeValue(c.ctx, jsVal); });
+		std::string nameStr = key;
+		if (!JS_IsException(jsVal))
+		{
+			if (!JS_IsConstructor(c.ctx, jsVal))
+			{
+				data.set(nameStr, wz_qjs_to_json(c, jsVal));
+			}
+			else if (!c.skip_constructors)
+			{
+				data.set(nameStr, "<constructor>");
+			}
+		}
+		else
+		{
+			debug(LOG_INFO, "Got an exception trying to get the value of \"%s\"?", nameStr.c_str());
+		}
+	}, false);
+	return data;
+}
+
+// Returns the type name of a Map key / Set value the save format can't recreate, or nullptr
+// (such keys would be restored as colliding keys, ex. every Symbol as null)
+static const char* unsaveableMapKeyTypeName(JSContext* ctx, JSValueConst key)
+{
+	const int tag = JS_VALUE_GET_TAG(key);
+	if (tag == JS_TAG_SYMBOL) { return "Symbol"; }
+	if (tag == JS_TAG_BIG_INT || tag == JS_TAG_SHORT_BIG_INT) { return "BigInt"; }
+	if (JS_IsFunction(ctx, key)) { return "function"; } // (including classes)
+	return nullptr;
+}
+
+// Serializes a Map / Set / Date (`kind`) into `j`, which already holds its "@@id"
+static void serializeBuiltinObjectForSave(JSToJsonContext& c, JSValue value, JSBuiltinObjectKind kind, nlohmann::ordered_json& j)
+{
+	JSContext* ctx = c.ctx;
+	j[WZ_JSON_TAG_KEY] = serializableBuiltinKindTag(kind);
+
+	// A subclass instance (ex. `class Registry extends Map`) also records its class
+	std::string className = getSerializableClassName(c, value);
+	if (!className.empty())
+	{
+		j[WZ_JSON_CLASS_KEY] = className;
+	}
+	else if (getBuiltinExoticClassName(c, value) != serializableBuiltinKindConstructorName(kind))
+	{
+		debug(LOG_SCRIPT, "Saving a script global of built-in type \"%s\" whose prototype is not a global class: its contents are saved, but it will be restored with the built-in %s prototype", serializableBuiltinKindConstructorName(kind), serializableBuiltinKindConstructorName(kind));
+	}
+
+	if (kind == JS_BUILTIN_OBJECT_KIND_DATE)
+	{
+		double timeValue = std::numeric_limits<double>::quiet_NaN();
+		if (JS_GetDateTimeValue(ctx, value, &timeValue) != 0)
+		{
+			JS_FreeValue(ctx, JS_GetException(ctx)); // (can't happen, the kind was checked)
+		}
+		// (an invalid date is a NaN, encoded like any other non-finite number)
+		j[WZ_JSON_VALUE_KEY] = wz_qjs_to_json(c, JS_NewFloat64(ctx, timeValue));
+	}
+	else
+	{
+		// Serializing a value can run script code (ex. a Proxy trap) that may mutate the Map / Set,
+		// so this walks a snapshot of the entries
+		nlohmann::ordered_json data = nlohmann::ordered_json::array();
+		JSValue* entries = nullptr;
+		uint32_t count = 0;
+		if (JS_GetMapOrSetEntries(ctx, value, &entries, &count) == 0)
+		{
+			auto free_entries = gsl::finally([ctx, entries, count] { JS_FreeMapOrSetEntries(ctx, entries, count); });
+			const bool isMap = (kind == JS_BUILTIN_OBJECT_KIND_MAP);
+			std::map<std::string, uint32_t> skippedKeyTypes; // type name -> count
+			for (uint32_t i = 0; i < count; i++)
+			{
+				if (const char* unsaveableTypeName = unsaveableMapKeyTypeName(ctx, entries[2 * i]))
+				{
+					skippedKeyTypes[unsaveableTypeName]++;
+					continue;
+				}
+				if (isMap)
+				{
+					nlohmann::ordered_json entry = nlohmann::ordered_json::array();
+					entry.push_back(wz_qjs_to_json(c, entries[2 * i]));
+					entry.push_back(wz_qjs_to_json(c, entries[2 * i + 1]));
+					data.push_back(std::move(entry));
+				}
+				else
+				{
+					data.push_back(wz_qjs_to_json(c, entries[2 * i]));
+				}
+			}
+			if (!skippedKeyTypes.empty())
+			{
+				uint32_t skippedCount = 0;
+				std::string skippedDescription;
+				for (const auto& it : skippedKeyTypes)
+				{
+					skippedCount += it.second;
+					if (!skippedDescription.empty()) { skippedDescription += ", "; }
+					skippedDescription += std::to_string(it.second) + " " + it.first;
+				}
+				debug(LOG_SCRIPT, (isMap) ? "Saving a Map in script globals: left out %u entries whose keys cannot be saved (%s)"
+					: "Saving a Set in script globals: left out %u values that cannot be saved (%s)",
+					skippedCount, skippedDescription.c_str());
+			}
+		}
+		else
+		{
+			debug(LOG_ERROR, "Failed to read the entries of a %s when saving script globals: %s", serializableBuiltinKindConstructorName(kind), QuickJS_DumpError(ctx).c_str());
+		}
+		j[WZ_JSON_DATA_KEY] = std::move(data);
+	}
+
+	// Own properties a script attached (ex. `map.meta = ...`)
+	OrderedJsonObjectBuilder props = collectOwnDataPropertiesForSave(c, value);
+	if (props.size() > 0)
+	{
+		j[WZ_JSON_PROPS_KEY] = props.take();
+	}
+}
+
 // Enable JSON support for custom types
 
 // NOTE: May throw if there is a circular reference!
@@ -4303,6 +4921,9 @@ nlohmann::ordered_json wz_qjs_to_json(JSToJsonContext &c, JSValue value)
 		}
 
 		bool isArray = WZ_QJS_IsArray(c.ctx, value) != 0;
+		// Map / Set / Date, by internal class (so including subclass instances)
+		const JSBuiltinObjectKind builtinKind = JS_GetBuiltinObjectKind(value);
+		const char* builtinKindTag = serializableBuiltinKindTag(builtinKind);
 
 		if (c.tag_class_instances)
 		{
@@ -4318,6 +4939,7 @@ nlohmann::ordered_json wz_qjs_to_json(JSToJsonContext &c, JSValue value)
 				// Record the targets's kind so a forward reference can build a matching
 				// placeholder. Object is the default (no @@kind).
 				if (isArray) { ref[WZ_JSON_KIND_KEY] = WZ_JSON_KIND_ARRAY; }
+				else if (builtinKindTag) { ref[WZ_JSON_KIND_KEY] = builtinKindTag; }
 				return ref;
 			}
 		}
@@ -4393,36 +5015,14 @@ nlohmann::ordered_json wz_qjs_to_json(JSToJsonContext &c, JSValue value)
 					j[WZ_JSON_PROPS_KEY] = std::move(props);
 				}
 			}
+			else if (builtinKindTag)
+			{
+				serializeBuiltinObjectForSave(c, value, builtinKind, j);
+			}
 			else
 			{
 				std::string className = getSerializableClassName(c, value);
-				OrderedJsonObjectBuilder data;
-				QuickJS_EnumerateObjectProperties(c.ctx, value, [&c, value, &data](const char *key, JSAtom &atom) {
-					if (isOwnAccessorProperty(c.ctx, value, atom))
-					{
-						// can't serialize getter/setter closures
-						debug(LOG_SCRIPT, "Skipping own accessor property \"%s\" when saving script global: getter/setter closures cannot be serialized", key);
-						return;
-					}
-					JSValue jsVal = JS_GetProperty(c.ctx, value, atom);
-					auto free_jsVal = gsl::finally([&c, jsVal] { JS_FreeValue(c.ctx, jsVal); });
-					std::string nameStr = key;
-					if (!JS_IsException(jsVal))
-					{
-						if (!JS_IsConstructor(c.ctx, jsVal))
-						{
-							data.set(nameStr, wz_qjs_to_json(c, jsVal));
-						}
-						else if (!c.skip_constructors)
-						{
-							data.set(nameStr, "<constructor>");
-						}
-					}
-					else
-					{
-						debug(LOG_INFO, "Got an exception trying to get the value of \"%s\"?", nameStr.c_str());
-					}
-				}, false);
+				OrderedJsonObjectBuilder data = collectOwnDataPropertiesForSave(c, value);
 				if (!className.empty())
 				{
 					j[WZ_JSON_TAG_KEY] = WZ_JSON_TAG_CLASS;
@@ -4431,9 +5031,10 @@ nlohmann::ordered_json wz_qjs_to_json(JSToJsonContext &c, JSValue value)
 				else
 				{
 					j[WZ_JSON_TAG_KEY] = WZ_JSON_TAG_OBJECT;
-					// Warn script authors when a built-in exotic object (Map/Set/Date/...) is
-					// being saved: its internal state lives in internal slots, not own
+					// Warn script authors when a built-in exotic object (WeakMap/RegExp/typed array/...)
+					// is being saved: its internal state lives in internal slots, not own
 					// properties, so it degrades to an (essentially empty) plain object.
+					// (Map / Set / Date are handled above.)
 					std::string builtinName = getBuiltinExoticClassName(c, value);
 					if (!builtinName.empty())
 					{
@@ -4562,6 +5163,8 @@ nlohmann::ordered_json wz_qjs_to_json(JSToJsonContext &c, JSValue value)
 			}
 			else
 			{
+				// (not convertible, ex. a Symbol, so clear the pending exception)
+				JS_FreeValue(c.ctx, JS_GetException(c.ctx));
 				j = nlohmann::ordered_json(); // null value
 			}
 			return j;

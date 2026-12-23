@@ -122,6 +122,7 @@ file(GLOB VK_SHADERS
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/generic.vert"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/construction_line.vert"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/rect.vert"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/rect_fade.vert"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/rect_instanced.vert"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/gfx_text.vert"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/gfx_color.vert"
@@ -147,6 +148,7 @@ file(GLOB VK_SHADERS
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/construction_line.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/rect_instanced.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/texturedrect.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/texturedrect_fade.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/gfx.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/text.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/terrain_combined_classic.frag"
@@ -174,11 +176,38 @@ file(GLOB VK_SHADERS
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/scene_compose_ssao.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/ssr_generate.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/ssr_blur.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/contact_shadow_generate.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/scene_compose_ssr.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/scene_fog.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/scene_tonemap.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/bloom_downsample.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/bloom_upsample.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_showcase.vert"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_showcase.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_showcase_shadowed.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_showcase_depth.vert"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_showcase_depth.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_showcase_depth_key.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_background.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_background_shadowed.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_background_glossy.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_particle.vert"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_particle.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_frosted.vert"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_frosted.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_sprite.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_detail.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_haze.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_floor_shadow.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_lens_fx.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_blur8.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_contact.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_dof.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_dof_variation.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_dof_tiles.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_dof_reach.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_accum.frag"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/menu_composite.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/range_ring_sdf.vert"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/range_ring_sdf.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/range_ring_composite.frag"
@@ -222,6 +251,7 @@ file(GLOB _vk_shader_stage_files
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/*.frag"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/*.tesc"
 	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/*.tese"
+	"${CMAKE_CURRENT_SOURCE_DIR}/base/shaders/vk/*.comp"
 )
 foreach(_vk_shader_file ${_vk_shader_stage_files})
 	if(NOT _vk_shader_file IN_LIST VK_SHADERS)
@@ -331,6 +361,26 @@ if(GLSLC)
 		endif()
 		list(APPEND SHADER_LIST "${_output_dir}/${_output_name}")
 	endforeach()
+
+	set(_vk_shader_list_file "${CMAKE_CURRENT_BINARY_DIR}/vk_shader_stages.txt")
+	string(REPLACE ";" "\n" _vk_shader_list_contents "${VK_SHADERS}\n")
+	set(_vk_shader_list_previous "")
+	if(EXISTS "${_vk_shader_list_file}")
+		file(READ "${_vk_shader_list_file}" _vk_shader_list_previous)
+	endif()
+	if(NOT _vk_shader_list_previous STREQUAL _vk_shader_list_contents)
+		file(WRITE "${_vk_shader_list_file}" "${_vk_shader_list_contents}")
+	endif()
+	set(_vk_shader_conventions_stamp "${CMAKE_CURRENT_BINARY_DIR}/vk_shader_conventions.stamp")
+	add_custom_command(OUTPUT "${_vk_shader_conventions_stamp}"
+		COMMAND "${CMAKE_COMMAND}" "-DSHADER_LIST_FILE=${_vk_shader_list_file}" "-DSTAMP_FILE=${_vk_shader_conventions_stamp}"
+			-P "${PROJECT_SOURCE_DIR}/cmake/WZCheckVulkanShaderConventions.cmake"
+		DEPENDS ${VK_SHADERS} "${_vk_shader_list_file}" "${PROJECT_SOURCE_DIR}/cmake/WZCheckVulkanShaderConventions.cmake"
+		COMMENT "Checking Vulkan shader conventions"
+		VERBATIM
+	)
+	list(APPEND SHADER_LIST "${_vk_shader_conventions_stamp}")
+
 	add_custom_target(glsl_compilation DEPENDS ${SHADER_LIST})
 	set_property(TARGET glsl_compilation PROPERTY FOLDER "data")
 else()
@@ -689,6 +739,7 @@ COMPRESS_ZIP(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/base.wz"
 		"ruleset.json"
 		"images"
 		"keyboards"
+		"menuscene"
 		"messages"
 		"misc"
 		"script"
@@ -735,11 +786,11 @@ COMPRESS_ZIP(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mp.wz"
 if(WZ_INCLUDE_VIDEOS)
 	set(_download_script_path "${PROJECT_SOURCE_DIR}/cmake/FetchURLRetry.cmake")
 	set(_sequences_dl_filename "sequences.wz")
-	set(_sequences_dl_urls "https://github.com/Warzone2100/wz-sequences/releases/download/v3/standard-quality-en-sequences.wz" "https://downloads.sourceforge.net/project/warzone2100/warzone2100/Videos/standard-quality-en/sequences.wz")
-	set(_sequences_dl_sha256 "142ae905be288cca33357a49f42b884c190e828fc0b1b1773ded5dff774f41a3")
+	set(_sequences_dl_urls "https://github.com/Warzone2100/wz-sequences/releases/download/v5/enhanced-quality-sequences.wz" "https://downloads.sourceforge.net/project/warzone2100/warzone2100/Videos-v5/enhanced-quality/sequences.wz")
+	set(_sequences_dl_sha256 "31e15b2713265919e8b9d5a408880d37d7b080da7d23a6074ceb74d57e5234ed")
 	set(_sequences_output_dir "${CMAKE_CURRENT_BINARY_DIR}")
 	set(_exstatus 1)
-	foreach(_sequences_dl_url "${_sequences_dl_urls}")
+	foreach(_sequences_dl_url ${_sequences_dl_urls})
 		execute_process(
 			COMMAND ${CMAKE_COMMAND}
 					-DFILENAME=${_sequences_dl_filename}

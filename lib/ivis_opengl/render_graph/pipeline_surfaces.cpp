@@ -47,6 +47,7 @@ constexpr PipelineSurfaceCatalogEntry makeCatalogEntry(
 	PipelineSurfaceId formatCompanion = PipelineSurfaceId::Count,
 	BlurResolutionStage blurResolutionStage = BlurResolutionStage::None,
 	ScenePostEffectId sceneEffect = ScenePostEffectId::Count,
+	BlurOwnerId blurOwner = BlurOwnerId::None,
 	uint32_t extentDivisor = 1)
 {
 	PipelineSurfaceCatalogEntry entry;
@@ -63,7 +64,19 @@ constexpr PipelineSurfaceCatalogEntry makeCatalogEntry(
 	entry.formatCompanion = formatCompanion;
 	entry.blurResolutionStage = blurResolutionStage;
 	entry.sceneEffect = sceneEffect;
+	entry.blurOwner = blurOwner;
 	entry.extentDivisor = extentDivisor;
+	return entry;
+}
+
+// Unused for now: no catalog entry declares a history policy on this branch.
+// The future temporal-reprojection blueprints (volumetric fog, TAA) will
+// declare their ping-pong rows through this helper.
+[[maybe_unused]] constexpr PipelineSurfaceCatalogEntry withHistory(PipelineSurfaceCatalogEntry entry,
+	SurfaceHistoryPolicy policy, PipelineSurfaceId partner)
+{
+	entry.historyPolicy = policy;
+	entry.historyPartner = partner;
 	return entry;
 }
 
@@ -83,10 +96,51 @@ constexpr PipelineSurfaceCatalogEntry makeBloomLevelEntry(uint32_t divisor)
 		PipelineSurfaceId::Count,
 		BlurResolutionStage::None,
 		ScenePostEffectId::Count,
+		BlurOwnerId::None,
 		divisor);
 }
 
-const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
+constexpr PipelineSurfaceCatalogEntry makeMenuReflectionEntry(uint32_t divisor)
+{
+	return makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SceneColor,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuReflectionActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		divisor);
+}
+
+constexpr PipelineSurfaceCatalogEntry makeMenuBlurLevelEntry(uint32_t divisor)
+{
+	return makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::DisplayColor,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuBlurActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		divisor);
+}
+
+constexpr PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 	// SceneColor
 	makeCatalogEntry(
 		PipelineSurfaceUsage::ColorResolve,
@@ -200,6 +254,54 @@ const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 		SurfaceProvisionMode::Allocate,
 		SurfaceStorageKind::SampledColor2D,
 		SurfaceLifetimePolicy::SwapchainBound),
+	// ContactShadowRaw - generate / shared-size blur V (R8, 1 = lit)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SingleChannelR8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::ContactShadows,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::Generate,
+		ScenePostEffectId::Count,
+		BlurOwnerId::ContactShadows),
+	// ContactShadowBlurH - horizontal-blur ping-pong at blur resolution
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SingleChannelR8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::ContactShadows,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::Blur,
+		ScenePostEffectId::Count,
+		BlurOwnerId::ContactShadows),
+	// ContactShadowBlurred - blur-res dest when blur is coarser than generate
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SingleChannelR8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::SeparateBlurBuffers,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::Blur,
+		ScenePostEffectId::Count,
+		BlurOwnerId::ContactShadows),
 	// SSAORaw - generate output / final blurred AO
 	makeCatalogEntry(
 		PipelineSurfaceUsage::ColorResolve,
@@ -214,7 +316,8 @@ const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 		SurfaceLifetimePolicy::SwapchainBound,
 		PipelineSurfaceId::Count,
 		BlurResolutionStage::Generate,
-		ScenePostEffectId::Ssao),
+		ScenePostEffectId::Ssao,
+		BlurOwnerId::Ssao),
 	// SSAOBlurH - horizontal-blur ping-pong at blur resolution
 	makeCatalogEntry(
 		PipelineSurfaceUsage::ColorResolve,
@@ -229,7 +332,8 @@ const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 		SurfaceLifetimePolicy::SwapchainBound,
 		PipelineSurfaceId::Count,
 		BlurResolutionStage::Blur,
-		ScenePostEffectId::Ssao),
+		ScenePostEffectId::Ssao,
+		BlurOwnerId::Ssao),
 	// SSAOBlurred - blur-res dest when blur is coarser than generate
 	makeCatalogEntry(
 		PipelineSurfaceUsage::ColorResolve,
@@ -244,7 +348,8 @@ const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 		SurfaceLifetimePolicy::SwapchainBound,
 		PipelineSurfaceId::Count,
 		BlurResolutionStage::Blur,
-		ScenePostEffectId::Ssao),
+		ScenePostEffectId::Ssao,
+		BlurOwnerId::Ssao),
 	// SSAOComposedColor - lit scene with AO applied
 	makeCatalogEntry(
 		PipelineSurfaceUsage::ColorResolve,
@@ -276,7 +381,8 @@ const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 		SurfaceLifetimePolicy::SwapchainBound,
 		PipelineSurfaceId::Count,
 		BlurResolutionStage::Generate,
-		ScenePostEffectId::Ssr),
+		ScenePostEffectId::Ssr,
+		BlurOwnerId::Ssr),
 	// SsrBlurH - horizontal-blur ping-pong at blur resolution (same premul contract)
 	makeCatalogEntry(
 		PipelineSurfaceUsage::ColorResolve,
@@ -291,7 +397,8 @@ const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 		SurfaceLifetimePolicy::SwapchainBound,
 		PipelineSurfaceId::Count,
 		BlurResolutionStage::Blur,
-		ScenePostEffectId::Ssr),
+		ScenePostEffectId::Ssr,
+		BlurOwnerId::Ssr),
 	// SsrBlurred - blur-res destination when blur is coarser than generate (same premul contract)
 	makeCatalogEntry(
 		PipelineSurfaceUsage::ColorResolve,
@@ -306,7 +413,8 @@ const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 		SurfaceLifetimePolicy::SwapchainBound,
 		PipelineSurfaceId::Count,
 		BlurResolutionStage::Blur,
-		ScenePostEffectId::Ssr),
+		ScenePostEffectId::Ssr,
+		BlurOwnerId::Ssr),
 	// SsrComposedColor - lit(+AO) scene with SSR applied
 	makeCatalogEntry(
 		PipelineSurfaceUsage::ColorResolve,
@@ -394,6 +502,291 @@ const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 	makeBloomLevelEntry(32u),
 	// BloomMip5 - 1/64 of the scene
 	makeBloomLevelEntry(64u),
+	// MenuBlur8, MenuBlur16 - 1/8 and 1/16 of the scene (Design Bay frosted glass)
+	makeMenuBlurLevelEntry(8u),
+	makeMenuBlurLevelEntry(16u),
+	// MenuShadowAtlas - Design Bay key light shadow + sky-visibility maps, sampled as raw depth
+	makeCatalogEntry(
+		PipelineSurfaceUsage::DepthOnly,
+		SurfaceExtentPolicy::MenuShadowAtlas,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::DepthSampled,
+		SurfaceGpuUsage::DepthStencilAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuShadowAtlasActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledDepth2D,
+		SurfaceLifetimePolicy::SwapchainBound),
+	// MenuShadowDome - Design Bay sky-visibility maps, when the atlas is split (sampled as raw depth)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::DepthOnly,
+		SurfaceExtentPolicy::MenuShadowDome,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::DepthSampled,
+		SurfaceGpuUsage::DepthStencilAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuShadowAtlasActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledDepth2D,
+		SurfaceLifetimePolicy::SwapchainBound),
+	// MenuSceneDepth - Design Bay sampleable scene depth (for the depth of field and the detail pass)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::DepthOnly,
+		SurfaceExtentPolicy::MatchScene,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::DepthSampled,
+		SurfaceGpuUsage::DepthStencilAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuSceneDepthActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledDepth2D,
+		SurfaceLifetimePolicy::SwapchainBound),
+	// MenuDofColor - Design Bay depth of field output (scene referred)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchScene,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SceneColor,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuDofActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound),
+	// MenuDofHalfColor - Design Bay depth of field, the out-of-focus field gathered at half resolution (scene referred)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SceneColor,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuDofActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		2u),
+	// MenuDofVariation - Design Bay depth of field, how the scene's colors vary in each 2x2 pixels (roughly as
+	// displayed: the least and most luminance and warmth)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::FixedRGBA8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuDofActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		2u),
+	// MenuDofTiles - Design Bay depth of field, the largest blur in each 8x8 block of the scene (as a share of the
+	// largest blur, rounded up), and how much its colors vary (for the shortcut where the scene is smooth)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::FixedRGBA8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuDofActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		8u),
+	// MenuDofReach - Design Bay depth of field, the largest blur within reach of each 8x8 block of the scene, and how
+	// much the scene's colors vary there
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::FixedRG8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuDofActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		8u),
+	// MenuHazeColor - Design Bay key light beam's haze at half resolution (display referred: added before the
+	// conversion to linear), and in alpha the contact shading's obscurance (with the contact shading at half resolution)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SceneColorWithAlpha,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuHazeActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		2u),
+	// MenuFloorShadowColor - Design Bay floor's shadows at half resolution (r = the key light's, g = the sky visibility)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SceneColor,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuFloorShadowActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		2u),
+	// MenuLensFx - Design Bay lens dirt (r, / 2) and anamorphic streaks' luminance (g, / 4) at a quarter of the
+	// resolution (both smooth)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::FixedRG8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuLensFxActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		4u),
+	// MenuContactShade - Design Bay contact shading's obscurance at half resolution
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SingleChannelR8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuContactActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		2u),
+	// MenuDetailColor - Design Bay detail pass output (scene referred)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchScene,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SceneColor,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuDetailActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound),
+	// MenuAccumColor - Design Bay settled accumulation (scene referred)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchScene,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::SceneColor,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuAccumActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound),
+	// MenuReflection - Design Bay floor reflection at half resolution (scene referred, alpha holds the reflected
+	// surface's height)
+	makeMenuReflectionEntry(2u),
+	// MenuReflectionDepth - its depth
+	makeCatalogEntry(
+		PipelineSurfaceUsage::DepthStencil,
+		SurfaceExtentPolicy::MatchSceneDivided,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::DepthStencil,
+		SurfaceGpuUsage::DepthStencilAttachment,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuReflectionActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::DepthStencilAttachment,
+		SurfaceLifetimePolicy::SwapchainBound,
+		PipelineSurfaceId::Count,
+		BlurResolutionStage::None,
+		ScenePostEffectId::Count,
+		BlurOwnerId::None,
+		2u),
+	// MenuReflectionBlur - a quarter of the scene (the reflection, blurred: a glossy floor)
+	makeMenuReflectionEntry(4u),
+	// MenuSmaaEdges, MenuSmaaWeights, MenuSmaaColor - Design Bay SMAA (as SmaaEdges, SmaaWeights, SmaaColor)
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchScene,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::FixedRG8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuSmaaActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound),
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchScene,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::FixedRGBA8,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuSmaaActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound),
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MatchScene,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::DisplayColor,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuSmaaActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::SwapchainBound),
+	// MenuHandoff - the Design Bay's last frame for the loading screen, in the swapchain's format (so it holds what was
+	// on screen exactly), at the size it was taken. Persistent: a resize stretches it rather than losing it
+	makeCatalogEntry(
+		PipelineSurfaceUsage::ColorResolve,
+		SurfaceExtentPolicy::MenuHandoff,
+		SurfaceSamplePolicy::One,
+		SurfaceFormatClass::PresentColor,
+		SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled,
+		SurfaceArrayLayerPolicy::One,
+		SurfaceEnablePolicy::MenuHandoffActive,
+		SurfaceProvisionMode::Allocate,
+		SurfaceStorageKind::SampledColor2D,
+		SurfaceLifetimePolicy::Persistent),
 	// TonemapColor: scene mapped to display range, the first display referred surface
 	makeCatalogEntry(
 		PipelineSurfaceUsage::ColorResolve,
@@ -457,7 +850,43 @@ const PipelineSurfaceCatalogTable PIPELINE_SURFACE_CATALOG = {{
 		SurfaceLifetimePolicy::SwapchainBound),
 }};
 
-void validatePipelineSurfaceCatalog()
+static constexpr bool catalogRowsEquivalentIgnoringHistory(const PipelineSurfaceCatalogEntry& a, const PipelineSurfaceCatalogEntry& b)
+{
+	return a.usage == b.usage
+		&& a.extentPolicy == b.extentPolicy
+		&& a.samplePolicy == b.samplePolicy
+		&& a.formatClass == b.formatClass
+		&& a.gpuUsage == b.gpuUsage
+		&& a.arrayLayerPolicy == b.arrayLayerPolicy
+		&& a.enablePolicy == b.enablePolicy
+		&& a.provisionMode == b.provisionMode
+		&& a.storageKind == b.storageKind
+		&& a.lifetimePolicy == b.lifetimePolicy
+		&& a.formatCompanion == b.formatCompanion
+		&& a.blurResolutionStage == b.blurResolutionStage
+		&& a.sceneEffect == b.sceneEffect
+		&& a.blurOwner == b.blurOwner
+		&& a.extentDivisor == b.extentDivisor;
+}
+
+// Not constexpr, so a failing rule stops constant evaluation at its marker and the compile error names it.
+[[maybe_unused]] static bool catalogRule_allocateRowNeedsStorageKind(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_wsiRowHasNoStorageKind(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_gpuUsageMatchesStorageKind(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_onlyShadowMapAndMenuHandoffArePersistent(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_matchCompanionNeedsPrecedingCompanion(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_scenePostEffectRowNeedsSceneEffect(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_contactShadowsRowOwnership(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_sceneEffectOnlyOnEffectRows(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_blurRowNeedsBlurOwner(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_historyRowNeedsPartner(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_historyPairRules(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_nonHistoryRowNamesNoPartner(size_t) { return false; }
+[[maybe_unused]] static bool catalogRule_exactlyTwoPersistentRows(size_t) { return false; }
+
+/// Every catalog rule, evaluated at compile time. Returns false on the first violation;
+/// the static_assert below pins the whole table.
+static constexpr bool pipelineSurfaceCatalogIsValid()
 {
 	size_t persistentCount = 0;
 	for (size_t i = 0; i < PIPELINE_SURFACE_COUNT; ++i)
@@ -465,19 +894,21 @@ void validatePipelineSurfaceCatalog()
 		const PipelineSurfaceCatalogEntry& cat = PIPELINE_SURFACE_CATALOG[i];
 		if (cat.provisionMode == SurfaceProvisionMode::Allocate)
 		{
-			ASSERT(cat.storageKind != SurfaceStorageKind::None,
-				"Allocate catalog row %zu must set storageKind", i);
+			if (cat.storageKind == SurfaceStorageKind::None)
+			{
+				return catalogRule_allocateRowNeedsStorageKind(i);
+			}
 		}
-		else
+		else if (cat.storageKind != SurfaceStorageKind::None)
 		{
-			ASSERT(cat.storageKind == SurfaceStorageKind::None,
-				"WSI catalog row %zu must use storageKind None", i);
+			return catalogRule_wsiRowHasNoStorageKind(i);
 		}
 
 		SurfaceGpuUsage expected = SurfaceGpuUsage::None;
 		switch (cat.storageKind)
 		{
 		case SurfaceStorageKind::SampledColor2D:
+		case SurfaceStorageKind::StorageColor2D:
 			expected = SurfaceGpuUsage::ColorAttachment | SurfaceGpuUsage::Sampled;
 			break;
 		case SurfaceStorageKind::MsaaColorAttachment:
@@ -487,8 +918,6 @@ void validatePipelineSurfaceCatalog()
 			expected = SurfaceGpuUsage::DepthStencilAttachment;
 			break;
 		case SurfaceStorageKind::SampledDepthArray:
-			expected = SurfaceGpuUsage::DepthStencilAttachment | SurfaceGpuUsage::Sampled;
-			break;
 		case SurfaceStorageKind::SampledDepth2D:
 			expected = SurfaceGpuUsage::DepthStencilAttachment | SurfaceGpuUsage::Sampled;
 			break;
@@ -498,55 +927,90 @@ void validatePipelineSurfaceCatalog()
 				: SurfaceGpuUsage::ColorAttachment;
 			break;
 		}
-		ASSERT(cat.gpuUsage == expected,
-			"Catalog row %zu gpuUsage does not match storageKind", i);
+		if (cat.gpuUsage != expected)
+		{
+			return catalogRule_gpuUsageMatchesStorageKind(i);
+		}
 
 		if (cat.lifetimePolicy == SurfaceLifetimePolicy::Persistent)
 		{
 			++persistentCount;
-			ASSERT(static_cast<PipelineSurfaceId>(i) == PipelineSurfaceId::ShadowMap,
-				"Only ShadowMap should be Persistent (row %zu)", i);
+			if (static_cast<PipelineSurfaceId>(i) != PipelineSurfaceId::ShadowMap
+				&& static_cast<PipelineSurfaceId>(i) != PipelineSurfaceId::MenuHandoff)
+			{
+				return catalogRule_onlyShadowMapAndMenuHandoffArePersistent(i);
+			}
 		}
 
 		if (cat.formatClass == SurfaceFormatClass::MatchCompanion)
 		{
-			ASSERT(cat.formatCompanion != PipelineSurfaceId::Count,
-				"MatchCompanion catalog row %zu requires formatCompanion", i);
-			ASSERT(static_cast<size_t>(cat.formatCompanion) < i,
-				"MatchCompanion companion index must precede dependent (row %zu)", i);
+			if (cat.formatCompanion == PipelineSurfaceId::Count
+				|| static_cast<size_t>(cat.formatCompanion) >= i)
+			{
+				return catalogRule_matchCompanionNeedsPrecedingCompanion(i);
+			}
 		}
 
-		const bool effectOwned = cat.enablePolicy == SurfaceEnablePolicy::ScenePostEffect
-			|| cat.enablePolicy == SurfaceEnablePolicy::SeparateBlurBuffers
-			|| cat.blurResolutionStage != BlurResolutionStage::None;
-		if (effectOwned)
+		if (cat.enablePolicy == SurfaceEnablePolicy::ScenePostEffect)
 		{
-			ASSERT(cat.sceneEffect != ScenePostEffectId::Count,
-				"Effect-owned catalog row %zu requires sceneEffect", i);
+			if (cat.sceneEffect == ScenePostEffectId::Count)
+			{
+				return catalogRule_scenePostEffectRowNeedsSceneEffect(i);
+			}
 		}
-		else
+		else if (cat.enablePolicy == SurfaceEnablePolicy::ContactShadows)
 		{
-			ASSERT(cat.sceneEffect == ScenePostEffectId::Count,
-				"sceneEffect is only valid for effect-owned rows (row %zu)", i);
+			if (cat.sceneEffect != ScenePostEffectId::Count
+				|| cat.blurOwner != BlurOwnerId::ContactShadows)
+			{
+				return catalogRule_contactShadowsRowOwnership(i); // ContactShadows row: no sceneEffect, blurOwner ContactShadows
+			}
+		}
+		else if (cat.enablePolicy != SurfaceEnablePolicy::SeparateBlurBuffers)
+		{
+			if (cat.sceneEffect != ScenePostEffectId::Count)
+			{
+				return catalogRule_sceneEffectOnlyOnEffectRows(i);
+			}
 		}
 		if (cat.blurResolutionStage != BlurResolutionStage::None
 			|| cat.enablePolicy == SurfaceEnablePolicy::SeparateBlurBuffers)
 		{
-			ASSERT(cat.sceneEffect == ScenePostEffectId::Ssao || cat.sceneEffect == ScenePostEffectId::Ssr,
-				"Blur catalog row %zu requires an SSAO/SSR owner", i);
+			if (cat.blurOwner == BlurOwnerId::None)
+			{
+				return catalogRule_blurRowNeedsBlurOwner(i);
+			}
+		}
+
+		if (cat.historyPolicy != SurfaceHistoryPolicy::None)
+		{
+			if (cat.historyPartner == PipelineSurfaceId::Count
+				|| static_cast<size_t>(cat.historyPartner) >= PIPELINE_SURFACE_COUNT)
+			{
+				return catalogRule_historyRowNeedsPartner(i);
+			}
+			const PipelineSurfaceCatalogEntry& partner = PIPELINE_SURFACE_CATALOG[static_cast<size_t>(cat.historyPartner)];
+			if (partner.historyPartner != static_cast<PipelineSurfaceId>(i)
+				|| (cat.historyPolicy == SurfaceHistoryPolicy::PingPong)
+					!= (partner.historyPolicy == SurfaceHistoryPolicy::PingPongPartner)
+				|| !catalogRowsEquivalentIgnoringHistory(cat, partner)
+				|| cat.samplePolicy != SurfaceSamplePolicy::One
+				|| (cat.storageKind != SurfaceStorageKind::StorageColor2D
+					&& cat.storageKind != SurfaceStorageKind::SampledColor2D))
+			{
+				return catalogRule_historyPairRules(i); // history pair rules: symmetric partners, mirrored fields, single-sample, sampled color kind
+			}
+		}
+		else if (cat.historyPartner != PipelineSurfaceId::Count)
+		{
+			return catalogRule_nonHistoryRowNamesNoPartner(i);
 		}
 	}
-	ASSERT(persistentCount == 1, "Expected exactly one Persistent catalog surface, got %zu", persistentCount);
+	return persistentCount == 2 || catalogRule_exactlyTwoPersistentRows(persistentCount);
 }
 
-struct CatalogValidator
-{
-	CatalogValidator()
-	{
-		validatePipelineSurfaceCatalog();
-	}
-};
-const CatalogValidator kCatalogValidator {};
+static_assert(pipelineSurfaceCatalogIsValid(),
+	"The pipeline surface catalog is inconsistent; see pipelineSurfaceCatalogIsValid in pipeline_surfaces.cpp");
 
 bool evalEnablePolicy(const PipelineSurfaceCatalogEntry& cat, const PipelineSurfaceSyncInputs& inputs)
 {
@@ -575,14 +1039,42 @@ bool evalEnablePolicy(const PipelineSurfaceCatalogEntry& cat, const PipelineSurf
 	case SurfaceEnablePolicy::ScenePostEffect:
 		return inputs.effects.enabled(cat.sceneEffect);
 	case SurfaceEnablePolicy::SeparateBlurBuffers:
-		return inputs.effects.enabled(cat.sceneEffect)
-			&& blurIsCoarser(inputs.sceneW, inputs.sceneH, inputs.effects.blurResolution(cat.sceneEffect));
+		return blurOwnerEnabled(inputs.effects, cat.blurOwner)
+			&& blurIsCoarser(inputs.sceneW, inputs.sceneH, blurResolution(inputs.effects, cat.blurOwner));
+	case SurfaceEnablePolicy::ContactShadows:
+		return inputs.effects.contactShadows;
 	case SurfaceEnablePolicy::ScenePrepassActive:
 		return inputs.prepassNeeds != PrepassNeed::None;
 	case SurfaceEnablePolicy::ScenePrepassNormalsActive:
 		return hasFlag(inputs.prepassNeeds, PrepassNeed::Normals);
 	case SurfaceEnablePolicy::BloomActive:
 		return inputs.effects.bloom && inputs.hdrScene;
+	case SurfaceEnablePolicy::MenuBlurActive:
+		return inputs.effects.menuBlur;
+	case SurfaceEnablePolicy::MenuShadowAtlasActive:
+		return inputs.effects.menuShadowAtlasSize > 0u;
+	case SurfaceEnablePolicy::MenuDofActive:
+		return inputs.effects.menuDof;
+	case SurfaceEnablePolicy::MenuHazeActive:
+		return inputs.effects.menuHaze && inputs.effects.menuDetail && inputs.effects.menuShadowAtlasSize > 0u;
+	case SurfaceEnablePolicy::MenuFloorShadowActive:
+		return inputs.effects.menuFloorShadow && inputs.effects.menuShadowAtlasSize > 0u;
+	case SurfaceEnablePolicy::MenuLensFxActive:
+		return inputs.effects.menuLensFx && inputs.effects.menuBlur;
+	case SurfaceEnablePolicy::MenuContactActive:
+		return inputs.effects.menuDetail;
+	case SurfaceEnablePolicy::MenuSceneDepthActive:
+		return inputs.effects.menuDof || inputs.effects.menuDetail;
+	case SurfaceEnablePolicy::MenuDetailActive:
+		return inputs.effects.menuDetail;
+	case SurfaceEnablePolicy::MenuAccumActive:
+		return inputs.effects.menuAccum;
+	case SurfaceEnablePolicy::MenuReflectionActive:
+		return inputs.effects.menuReflection;
+	case SurfaceEnablePolicy::MenuSmaaActive:
+		return inputs.effects.menuSmaa;
+	case SurfaceEnablePolicy::MenuHandoffActive:
+		return inputs.effects.menuHandoffWidth > 0u && inputs.effects.menuHandoffHeight > 0u;
 	}
 	ASSERT(false, "Unknown SurfaceEnablePolicy");
 	return false;
@@ -641,6 +1133,18 @@ pixel_format resolveFormat(SurfaceFormatClass formatClass, PipelineSurfaceId for
 		return pixel_format::FORMAT_RGBA8_UNORM_PACK8;
 	case SurfaceFormatClass::SingleChannelR8:
 		return pixel_format::FORMAT_R8_UNORM;
+	case SurfaceFormatClass::SceneColorWithAlpha:
+		switch (caps.sceneColorFormat)
+		{
+		case pixel_format::FORMAT_B10G11R11_UFLOAT_PACK32:
+			return pixel_format::FORMAT_R16G16B16A16_SFLOAT;
+		case pixel_format::FORMAT_A2B10G10R10_UNORM_PACK32:
+			return caps.halfFloatColor ? pixel_format::FORMAT_R16G16B16A16_SFLOAT : pixel_format::FORMAT_RGBA8_UNORM_PACK8;
+		case pixel_format::FORMAT_RGB8_UNORM_PACK8:
+			return pixel_format::FORMAT_RGBA8_UNORM_PACK8;
+		default:
+			return caps.sceneColorFormat;
+		}
 	}
 	return pixel_format::invalid;
 }
@@ -665,7 +1169,7 @@ void resolveExtent(const PipelineSurfaceCatalogEntry& cat, const PipelineSurface
 		uint32_t divisor = cat.extentDivisor;
 		if (cat.blurResolutionStage != BlurResolutionStage::None)
 		{
-			const BlurResolution& resolution = inputs.effects.blurResolution(cat.sceneEffect);
+			const BlurResolution resolution = blurResolution(inputs.effects, cat.blurOwner);
 			divisor = cat.blurResolutionStage == BlurResolutionStage::Generate
 				? resolution.generateDivisor
 				: resolution.blurDivisor;
@@ -677,6 +1181,18 @@ void resolveExtent(const PipelineSurfaceCatalogEntry& cat, const PipelineSurface
 	case SurfaceExtentPolicy::ShadowMapSquare:
 		width = inputs.shadowMapSize;
 		height = inputs.shadowMapSize;
+		break;
+	case SurfaceExtentPolicy::MenuShadowAtlas:
+		width = inputs.effects.menuShadowAtlasSize;
+		height = inputs.effects.menuShadowAtlasSize;
+		break;
+	case SurfaceExtentPolicy::MenuShadowDome:
+		width = inputs.effects.menuShadowAtlasSize / 2u;
+		height = inputs.effects.menuShadowAtlasSize;
+		break;
+	case SurfaceExtentPolicy::MenuHandoff:
+		width = inputs.effects.menuHandoffWidth;
+		height = inputs.effects.menuHandoffHeight;
 		break;
 	}
 }
@@ -692,6 +1208,37 @@ const PipelineSurfaceCatalogEntry& pipelineSurfaceCatalogEntry(PipelineSurfaceId
 	return PIPELINE_SURFACE_CATALOG[static_cast<size_t>(id)];
 }
 
+PipelineSurfaceId historyPhysicalSurface(const PipelineSurfaceCatalogEntry& cat, PipelineSurfaceId logical,
+	HistorySlot slot, uint32_t phase)
+{
+	if (cat.historyPolicy == SurfaceHistoryPolicy::None)
+	{
+		ASSERT(slot == HistorySlot::Current, "Previous slot requested for non-history surface %u", static_cast<unsigned>(logical));
+		return logical;
+	}
+	ASSERT_OR_RETURN(logical, cat.historyPolicy == SurfaceHistoryPolicy::PingPong,
+		"History partner %u named directly", static_cast<unsigned>(logical));
+	const bool partner = ((phase & 1u) != 0u) != (slot == HistorySlot::Previous);
+	return partner ? cat.historyPartner : logical;
+}
+
+PipelineSurfaceId historyPhysicalSurface(PipelineSurfaceId logical, HistorySlot slot, uint32_t phase)
+{
+	return historyPhysicalSurface(pipelineSurfaceCatalogEntry(logical), logical, slot, phase);
+}
+
+bool isHistorySurface(PipelineSurfaceId id)
+{
+	return id != PipelineSurfaceId::Count
+		&& pipelineSurfaceCatalogEntry(id).historyPolicy == SurfaceHistoryPolicy::PingPong;
+}
+
+bool isHistoryPartnerSurface(PipelineSurfaceId id)
+{
+	return id != PipelineSurfaceId::Count
+		&& pipelineSurfaceCatalogEntry(id).historyPolicy == SurfaceHistoryPolicy::PingPongPartner;
+}
+
 void collectPipelineSurfaceIdsByLifetime(SurfaceLifetimePolicy policy,
 	std::vector<PipelineSurfaceId>& out)
 {
@@ -703,6 +1250,20 @@ void collectPipelineSurfaceIdsByLifetime(SurfaceLifetimePolicy policy,
 			out.push_back(static_cast<PipelineSurfaceId>(i));
 		}
 	}
+}
+
+std::vector<TrackedHistorySurface> collectHistorySurfaces()
+{
+	std::vector<TrackedHistorySurface> tracked;
+	for (size_t i = 0; i < PIPELINE_SURFACE_COUNT; ++i)
+	{
+		const PipelineSurfaceId id = static_cast<PipelineSurfaceId>(i);
+		if (isHistorySurface(id))
+		{
+			tracked.push_back(TrackedHistorySurface{ id, PIPELINE_SURFACE_CATALOG[i].historyPartner });
+		}
+	}
+	return tracked;
 }
 
 bool context::syncPipelineSurfaces()
@@ -794,7 +1355,9 @@ ResolvedSurfaceTable resolvePipelineSurfaces(const PipelineSurfaceSyncInputs& in
 		uint32_t height = 0;
 		resolveExtent(cat, inputs, width, height);
 
-		if (cat.extentPolicy == SurfaceExtentPolicy::ShadowMapSquare && inputs.shadowMapSize == 0u)
+		if ((cat.extentPolicy == SurfaceExtentPolicy::ShadowMapSquare && inputs.shadowMapSize == 0u)
+			|| ((cat.extentPolicy == SurfaceExtentPolicy::MenuShadowAtlas || cat.extentPolicy == SurfaceExtentPolicy::MenuShadowDome)
+				&& inputs.effects.menuShadowAtlasSize == 0u))
 		{
 			spec.enabled = false;
 			spec.preserveIfDisabled = false;
@@ -826,6 +1389,18 @@ abstract_texture* PipelineSurfaceStore::get(PipelineSurfaceId id) const
 {
 	ASSERT(id != PipelineSurfaceId::Count, "Invalid pipeline surface ID");
 	return _slots[static_cast<size_t>(id)].texture;
+}
+
+uint64_t PipelineSurfaceStore::generation(PipelineSurfaceId id) const
+{
+	ASSERT(id != PipelineSurfaceId::Count, "Invalid pipeline surface ID");
+	return _generations[static_cast<size_t>(id)];
+}
+
+void PipelineSurfaceStore::bumpGeneration(PipelineSurfaceId id)
+{
+	ASSERT(id != PipelineSurfaceId::Count, "Invalid pipeline surface ID");
+	++_generations[static_cast<size_t>(id)];
 }
 
 const ResolvedSurfaceSpec& PipelineSurfaceStore::spec(PipelineSurfaceId id) const
@@ -909,6 +1484,7 @@ bool PipelineSurfaceStore::ensure(const ResolvedSurfaceTable& resolved, SurfaceA
 				ensurePrepared();
 				alloc.destroy(id, slot.texture);
 				slot.texture = nullptr;
+				bumpGeneration(id);
 				changed = true;
 			}
 			slot.spec = spec;
@@ -919,6 +1495,7 @@ bool PipelineSurfaceStore::ensure(const ResolvedSurfaceTable& resolved, SurfaceA
 			ensurePrepared();
 			alloc.destroy(id, slot.texture);
 			slot.texture = nullptr;
+			bumpGeneration(id);
 			changed = true;
 		}
 		abstract_texture* created = nullptr;
@@ -935,6 +1512,7 @@ bool PipelineSurfaceStore::ensure(const ResolvedSurfaceTable& resolved, SurfaceA
 		}
 		slot.texture = created;
 		slot.spec = spec;
+		bumpGeneration(id);
 		changed = true;
 	}
 	if (changed)
@@ -952,6 +1530,10 @@ void PipelineSurfaceStore::resetAll(SurfaceAllocator& alloc)
 		const auto id = static_cast<PipelineSurfaceId>(i);
 		PipelineSurfaceSlotView& slot = _slots[i];
 		alloc.destroy(id, slot.texture);
+		if (slot.texture != nullptr)
+		{
+			bumpGeneration(id);
+		}
 		slot.texture = nullptr;
 		slot.spec = ResolvedSurfaceSpec {};
 	}
@@ -967,6 +1549,10 @@ void PipelineSurfaceStore::resetIds(SurfaceAllocator& alloc, const PipelineSurfa
 		ASSERT(id != PipelineSurfaceId::Count, "Invalid pipeline surface ID");
 		PipelineSurfaceSlotView& slot = _slots[static_cast<size_t>(id)];
 		alloc.destroy(id, slot.texture);
+		if (slot.texture != nullptr)
+		{
+			bumpGeneration(id);
+		}
 		slot.texture = nullptr;
 		slot.spec = ResolvedSurfaceSpec {};
 	}
