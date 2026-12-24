@@ -4944,7 +4944,7 @@ WzMultiplayerOptionsTitleUI::MultiMessagesResult WzMultiplayerOptionsTitleUI::fr
 				got_stats = false;
 				for (uint32_t i = 0; i < MAX_CONNECTED_PLAYERS; ++i)
 					if (i != NetPlay.hostPlayer && NetPlay.players[i].allocated)
-						;//sendMultiStats(i); // TOTO stats
+						{}//sendMultiStats(i); // TOTO stats
 			}
 		}
 	}
