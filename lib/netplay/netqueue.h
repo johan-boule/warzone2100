@@ -133,8 +133,8 @@ public:
 
 	void append(const uint8_t* src, size_t len)
 	{
-		auto resultLen = data_.size() + len;
-		ASSERT_OR_RETURN(, resultLen <= UINT16_MAX, "Resulting message length exceeds uint16_t max: %zu", resultLen);
+		auto resultLen = payloadSize() + len;
+		ASSERT_OR_RETURN(, resultLen <= UINT16_MAX, "Resulting message payload length exceeds uint16_t max: %zu", resultLen);
 		data_.insert(data_.end(), src, src + len);
 	}
 
@@ -242,6 +242,8 @@ public:
 		if (numCopyBytes < numBytes)
 		{
 			memset(pOut + numCopyBytes, 0, numBytes - numCopyBytes);
+			markInvalid();
+			return;
 		}
 		index += numCopyBytes;
 	}
@@ -257,7 +259,21 @@ public:
 			vOut.resize(vOut.size() + numCopyBytes);
 			memcpy(&(vOut[startIdx]), &((*msgData)[index]), numCopyBytes);
 		}
+		if (numCopyBytes < desiredBytes)
+		{
+			markInvalid();
+			return;
+		}
 		index += numCopyBytes;
+	}
+	void skip(size_t numBytes) const
+	{
+		if (numBytes > remaining())
+		{
+			markInvalid();
+			return;
+		}
+		index += numBytes;
 	}
 	bool valid() const
 	{

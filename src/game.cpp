@@ -5989,6 +5989,20 @@ static bool loadSaveDroid(const char *pFileName, GameWorld& world, PerPlayerDroi
 			pos.y = clip(pos.y, world_coord(1), world_coord(world.map.height - 1));
 		}
 
+		const int savedMoveStatus = ini.value("moveStatus", 0).toInt();
+		const int savedPathIndex = ini.value("pathIndex", 0).toInt();
+		const int numPoints = ini.value("pathLength", 0).toInt();
+		if (savedMoveStatus < MOVEINACTIVE || savedMoveStatus > MOVESHUFFLE)
+		{
+			debug(LOG_ERROR, "%s: droid %s has invalid moveStatus %d", pFileName, sortedList[i].second.toUtf8().c_str(), savedMoveStatus);
+			return false;
+		}
+		if (numPoints < 0 || numPoints > MAP_MAXAREA || savedPathIndex < 0 || savedPathIndex > numPoints)
+		{
+			debug(LOG_ERROR, "%s: droid %s has invalid path (pathLength %d, pathIndex %d)", pFileName, sortedList[i].second.toUtf8().c_str(), numPoints, savedPathIndex);
+			return false;
+		}
+
 		/* Create the Droid */
 		turnOffMultiMsg(true);
 		if (id > 0)
@@ -5999,8 +6013,8 @@ static bool loadSaveDroid(const char *pFileName, GameWorld& world, PerPlayerDroi
 			// will generate a new id
 			psDroid = reallyBuildDroid(world, psTemplate, pos, player, onMission, rot);
 		}
-		ASSERT_OR_RETURN(false, psDroid != nullptr, "Failed to build unit %s", sortedList[i].second.toUtf8().c_str());
 		turnOffMultiMsg(false);
+		ASSERT_OR_RETURN(false, psDroid != nullptr, "Failed to build unit %s", sortedList[i].second.toUtf8().c_str());
 		ASSERT(id != 0, "Droid ID should never be zero here");
 		// conditional check so that existing saved games don't break
 		if (ini.contains("originalBody"))
@@ -6105,19 +6119,6 @@ static bool loadSaveDroid(const char *pFileName, GameWorld& world, PerPlayerDroi
 			}
 		}
 
-		const int savedMoveStatus = ini.value("moveStatus", 0).toInt();
-		const int savedPathIndex = ini.value("pathIndex", 0).toInt();
-		const int numPoints = ini.value("pathLength", 0).toInt();
-		if (savedMoveStatus < MOVEINACTIVE || savedMoveStatus > MOVESHUFFLE)
-		{
-			debug(LOG_ERROR, "%s: droid %s has invalid moveStatus %d", pFileName, sortedList[i].second.toUtf8().c_str(), savedMoveStatus);
-			return false;
-		}
-		if (numPoints < 0 || numPoints > MAP_MAXAREA || savedPathIndex < 0 || savedPathIndex > numPoints)
-		{
-			debug(LOG_ERROR, "%s: droid %s has invalid path (pathLength %d, pathIndex %d)", pFileName, sortedList[i].second.toUtf8().c_str(), numPoints, savedPathIndex);
-			return false;
-		}
 		psDroid->sMove.Status = (MOVE_STATUS)savedMoveStatus;
 		std::vector<Vector2i> route(numPoints);
 		for (int j = 0; j < numPoints; j++)
@@ -6785,7 +6786,7 @@ static bool loadSaveStructure2(const char *pFileName, GameWorld& world)
 		{
 			id = generateSynchronisedObjectId();
 		}
-		debug(LOG_NEVER, "trying to build structure %i;%i;%s;%i;%i", id, player, psStats->name.toUtf8().c_str(), map_coord(pos.y), map_coord(pos.y));
+		debug(LOG_NEVER, "trying to build structure %i;%i;%s;%i;%i", id, player, psStats->name.toUtf8().c_str(), map_coord(pos.x), map_coord(pos.y));
 		psStructure = buildStructureDir(world, psStats, pos.x, pos.y, rot.direction, player, true, id);
 		ASSERT(psStructure, "Unable to create structure");
 		if (!psStructure)
@@ -7458,7 +7459,8 @@ static bool loadWzMapFeature(WzMap::Map &wzMap, std::unordered_map<UDWORD, UDWOR
 		}
 
 		pFeature->rot.direction = feature.direction;
-		pFeature->player = (feature.player.has_value()) ? feature.player.value() : PLAYER_FEATURE;
+		const bool hasValidPlayer = feature.player.has_value() && feature.player.value() >= 0 && feature.player.value() < MAX_PLAYERS;
+		pFeature->player = (hasValidPlayer) ? feature.player.value() : PLAYER_FEATURE;
 	}
 
 	return true;
@@ -8430,11 +8432,10 @@ bool writeStructLimitsFile(const char *pFileName)
 bool readFiresupportDesignators(const char *pFileName)
 {
 	WzConfig ini(pFileName, WzConfig::ReadOnly);
-	std::vector<WzString> list = ini.childGroups();
 
-	for (size_t i = 0; i < list.size(); ++i)
+	for (int player = 0; player < MAX_PLAYERS; ++player)
 	{
-		uint32_t id = ini.value("Player_" + WzString::number(i) + "/id", NULL_ID).toInt();
+		uint32_t id = ini.value("Player_" + WzString::number(player) + "/id", NULL_ID).toInt();
 		if (id != NULL_ID)
 		{
 			BASE_OBJECT *psObj = getBaseObjFromId(id);

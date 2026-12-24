@@ -171,7 +171,7 @@ void autoLagKickRoutine(std::chrono::steady_clock::time_point now)
 		{
 			continue;
 		}
-		if (i > MAX_PLAYERS && !gtimeShouldWaitForPlayer(i))
+		if (i >= MAX_PLAYERS && !gtimeShouldWaitForPlayer(i))
 		{
 			continue;
 		}
@@ -189,7 +189,7 @@ void autoLagKickRoutine(std::chrono::steady_clock::time_point now)
 		{
 			auto waitingForLoadTime = std::chrono::duration_cast<std::chrono::seconds>(now - ingame.startTime);
 			auto loadGracePeriod = std::chrono::seconds(LAG_INITIAL_LOAD_GRACEPERIOD);
-			if (i > MAX_PLAYERS)
+			if (i >= MAX_PLAYERS)
 			{
 				// special handling for spectator slots:
 				// if all actual players are loaded
@@ -292,7 +292,7 @@ void autoDesyncKickRoutine(std::chrono::steady_clock::time_point now)
 		{
 			continue;
 		}
-		if (i > MAX_PLAYERS && !gtimeShouldWaitForPlayer(i))
+		if (i >= MAX_PLAYERS && !gtimeShouldWaitForPlayer(i))
 		{
 			continue;
 		}
@@ -393,7 +393,7 @@ void autoLobbyNotReadyKickRoutine(std::chrono::steady_clock::time_point now)
 		{
 			continue;
 		}
-		if (i > MAX_PLAYERS && !gtimeShouldWaitForPlayer(i))
+		if (i >= MAX_PLAYERS && !gtimeShouldWaitForPlayer(i))
 		{
 			continue;
 		}
@@ -2661,10 +2661,13 @@ bool recvMapFileRequested(NETQUEUE queue)
 	}
 
 	PHYSFS_sint64 fileSize_64 = PHYSFS_fileLength(pFileHandle);
-	ASSERT_OR_RETURN(false, fileSize_64 <= 0xFFFFFFFF, "File is too big!");
-	ASSERT_OR_RETURN(false, fileSize_64 >= 0, "Filesize < 0; can't be determined");
+	if (fileSize_64 < 0 || fileSize_64 > static_cast<PHYSFS_sint64>(MAX_NET_TRANSFERRABLE_FILE_SIZE))
+	{
+		ASSERT(false, "Filesize can't be determined, or is too large (size: %" PRIi64 ")", static_cast<int64_t>(fileSize_64));
+		PHYSFS_close(pFileHandle);
+		return false;
+	}
 	uint32_t fileSize_u32 = (uint32_t)fileSize_64;
-	ASSERT_OR_RETURN(false, fileSize_u32 <= MAX_NET_TRANSFERRABLE_FILE_SIZE, "Filesize is too large; (size: %" PRIu32")", fileSize_u32);
 
 	// Schedule file to be sent.
 	debug(LOG_INFO, "File is valid, sending [directory: %s] %s to client %u", WZ_PHYSFS_getRealDir_String(filename.c_str()).c_str(), filename.c_str(), player);
@@ -3085,7 +3088,7 @@ int32_t findPlayerIndexByPosition(uint32_t position)
 
 bool setGameStoryLogPlayerDataValue(uint32_t playerIndex, const std::string& key_str, const std::string& value_str)
 {
-	if (playerIndex > MAX_PLAYERS)
+	if (playerIndex >= NetPlay.scriptSetPlayerDataStrings.size())
 	{
 		return false;
 	}

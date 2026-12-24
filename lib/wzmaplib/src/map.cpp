@@ -346,12 +346,7 @@ static std::string& leftPadStrToMinimumLength(std::string& str, size_t minimumSt
 	}
 
 	size_t leftPaddingRequired = minimumStringLength - str.length();
-	std::string strPadding;
-	for (size_t i = 0; i < leftPaddingRequired; i++)
-	{
-		strPadding.resize(leftPaddingRequired, paddingChar);
-	}
-	str = str + strPadding;
+	str.insert(0, leftPaddingRequired, paddingChar);
 	return str;
 }
 
@@ -681,8 +676,8 @@ static void jsonSetBaseMapObjectInfo(nlohmann::ordered_json& jsonObj, uint32_t j
 		// "rotation" must contain at least one components [x] - jsonFileVersion_v1 always expects 3 (and ignores all but the first)
 		rotation = nlohmann::ordered_json::array();
 		rotation.push_back(mapObj.direction);
-		position.push_back(0);
-		position.push_back(0);
+		rotation.push_back(0);
+		rotation.push_back(0);
 	}
 	else
 	{

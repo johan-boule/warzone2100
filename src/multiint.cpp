@@ -3143,7 +3143,7 @@ bool kickRedirectPlayer(uint32_t player_id, const KickRedirectInfo& redirectInfo
 		return false;
 	}
 
-	if (redirectStr.size() > MAX_KICK_REASON)
+	if (redirectStr.size() >= MAX_KICK_REASON)
 	{
 		debug(LOG_ERROR, "Encoded redirect string length (%zu) exceeds maximum supported - redirect failed", redirectStr.size());
 		return false;
@@ -4532,7 +4532,7 @@ WzMultiplayerOptionsTitleUI::MultiMessagesResult WzMultiplayerOptionsTitleUI::fr
 			{
 				// supplied NET_HOST_CONFIG is not valid
 				stopJoining(std::make_shared<WzMsgBoxTitleUI>(WzString(_("Disconnected from host:")), WzString(_("Host supplied invalid host config")), parent), ERROR_INVALID);
-				break;
+				return MultiMessagesResult::StoppedJoining;
 			}
 			updateGameOptions();
 			break;

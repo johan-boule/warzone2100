@@ -602,7 +602,8 @@ bool removeDroidBase(DROID *psDel, WorldObjectState& objState)
 		psDel->sMove.psFormation = nullptr;
 	}
 
-	if (psDel->action == DACTION_DROIDREPAIR)
+	// (its target may be gone already, ex. one that has just changed sides: droidCancelRepairers() stopped that repair)
+	if (psDel->action == DACTION_DROIDREPAIR && castDroid(psDel->psActionTarget[0]) != nullptr)
 	{
 		droidRepairStopped(castDroid(psDel->psActionTarget[0]), psDel);
 	}
@@ -2707,7 +2708,7 @@ void droidIncreaseExperience(DROID *psDroid, uint32_t experienceInc)
 		}
 	}
 
-	ASSERT_OR_RETURN(, experienceInc < (int)(2.1 * 65536), "Experience increase out of range");
+	ASSERT_OR_RETURN(, experienceInc < maxExperienceIncrease(psDroid->player), "Experience increase out of range");
 
 	int startingDroidRank = getDroidLevel(psDroid);
 
