@@ -30,7 +30,11 @@ fi
 # a non-msys process between the parent and child, e.g. using cmd //c $PWD/msys64/usr/bin/pacman -Q
 # Getting the quoting and path translation right is left as an exercice.
 
-packages=(
+unix_packages=(
+	zip
+)
+
+win_packages=(
 	git
 	cmake
 	ninja
@@ -42,7 +46,6 @@ packages=(
 	shaderc
 	gettext
 	asciidoctor
-	zip
 )
 
-exec pacman --sync --noconfirm --needed ${packages[*]/#/mingw-w64-clang-x86_64-}
+exec pacman --sync --noconfirm --needed ${unix_packages[*]} ${win_packages[*]/#/mingw-w64-clang-x86_64-}
