@@ -42,6 +42,7 @@ packages=(
 	shaderc
 	gettext
 	asciidoctor
+	zip
 )
 
 exec pacman --sync --noconfirm --needed ${packages[*]/#/mingw-w64-clang-x86_64-}
