@@ -8,7 +8,7 @@ src=sect
 
 cmake=(exec cmake
 	-G 'Ninja Multi-Config' -S $src -B $src/build --install-prefix=$PWD/$src/install
-	--toolchain vcpkg/scripts/buildsystems/vcpkg.cmake
+	--toolchain $PWD/vcpkg/scripts/buildsystems/vcpkg.cmake
 	# The following script wrongly hardcodes cmake compiler var to x86_64-w64-mingw32-g++!
 	# Standalone llvm-mingw distribution puts g++ as an alias for clang++ :-(
 	# For msys, this makes no sense as we can install both gcc and clang.
