@@ -12,7 +12,7 @@ cmake=(exec cmake
 	# The following script wrongly hardcodes cmake compiler var to x86_64-w64-mingw32-g++!
 	# Standalone llvm-mingw distribution puts g++ as an alias for clang++ :-(
 	# For msys, this makes no sense as we can install both gcc and clang.
-	# The whole script appears to be useless unless we cross-compile.
+	# The whole script is useless in our case since we only have one compiler and cmake picks it up.
 	#-D VCPKG_CHAINLOAD_TOOLCHAIN_FILE=$src/.ci/cmake/toolchains/x86_64-w64-mingw32.cmake
 	-D VCPKG_HOST_TRIPLET=x64-mingw-dynamic-release
 	-D VCPKG_TARGET_TRIPLET=x64-mingw-dynamic
