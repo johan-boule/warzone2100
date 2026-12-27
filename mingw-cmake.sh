@@ -18,15 +18,34 @@ cmake=(exec cmake
 	-D VCPKG_TARGET_TRIPLET=x64-mingw-dynamic
 	-D WZ_MINGW_DIST_PATH=$(dirname $(command -v c++)) # let install find runtime libs
 	-D WZ_DISTRIBUTOR='sect distributor'
-	-D WZ_BUILDMANIFEST=1
+	-D WZ_BUILDMANIFEST=true
 	-D WZ_BUILDMANIFEST_PUBLISHER='sect publisher'
 	-D WZ_BUILDMANIFEST_PLATFORM=windows-x64
-	-D ENABLE_GNS_NETWORK_BACKEND=0
-	-D ENABLE_DISCORD=0
+	-D ENABLE_GNS_NETWORK_BACKEND=false
+	-D ENABLE_DISCORD=false
 	-D DISCORD_RPC_APPID=1586517373287014410
-	-D WZ_BUILD_SENTRY=0
+	-D WZ_BUILD_SENTRY=false
 	-D SENTRY_BACKEND=crashpad
-	-D WZ_PROJECT_BUILD=ON # allow sentry to use the DSN
+	-D WZ_PROJECT_BUILD=true # allow sentry to use the DSN
 	-D CMAKE_ASM_MASM_COMPILER=llvm-ml64 # this is for sentry
 )
 "${cmake[@]}"
+
+exit
+
+cmake --build $src/build --config Debug --verbose -- -k0 -j1
+cmake --build $src/build --config Release
+
+cmake --install $src/build --config Release
+
+cpack -G ZIP -C Release \
+	-D CPACK_PACKAGE_FILE_NAME=warzone2100_archive \
+	-D CPACK_COMPONENTS_ALL_IN_ONE_PACKAGE=true \
+	-D CPACK_INCLUDE_TOPLEVEL_DIRECTORY=false \
+	-D CPACK_ARCHIVE_COMPONENT_INSTALL=true \
+
+cpack -G 7Z -C Release \
+	-D CPACK_PACKAGE_FILE_NAME=warzone2100_debugsymbols \
+	-D CPACK_COMPONENTS_ALL='DebugSymbols;AdditionalDebugSymbols' \
+	-D CPACK_INCLUDE_TOPLEVEL_DIRECTORY=false \
+	-D CPACK_ARCHIVE_COMPONENT_INSTALL=true
