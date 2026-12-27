@@ -14,7 +14,7 @@ fi
 src=sect
 
 exec vcpkg/vcpkg install \
-	--triplet=x64-mingw-dynamic \
-	--host-triplet=x64-mingw-dynamic-release \
+	--x-manifest-root=$src \
 	--overlay-ports=$src/.ci/vcpkg/overlay-ports \
-	--x-manifest-root=$src
+	--host-triplet=x64-mingw-dynamic-release \
+	--triplet=x64-mingw-dynamic
