@@ -6,8 +6,7 @@ cd ${BASH_SOURCE%/*}/..
 
 src=sect
 
-cmake=(exec cmake
-	-G 'Ninja Multi-Config' -S $src -B $src/build --install-prefix=$PWD/$src/install
+cmake=(exec cmake -G 'Ninja Multi-Config' -S $src -B $src/build --install-prefix=$PWD/$src/install
 	-D CMAKE_EXPORT_COMPILE_COMMANDS=true
 
 	--toolchain $PWD/vcpkg/scripts/buildsystems/vcpkg.cmake
@@ -18,6 +17,8 @@ cmake=(exec cmake
 	# The whole script is useless in our case since we only have one compiler and cmake picks it up.
 	#-D VCPKG_CHAINLOAD_TOOLCHAIN_FILE=$src/.ci/cmake/toolchains/x86_64-w64-mingw32.cmake
 
+	#-D VCPKG_OVERLAY_PORTS=$src/.ci/vcpkg/overlay-ports # already done by: $src/cmake/WZVcpkgInit.cmake
+	#-D VCPKG_OVERLAY_TRIPLETS=$src/.ci/vcpkg/overlay-triplets # already done by: $src/cmake/WZVcpkgInit.cmake
 	-D VCPKG_HOST_TRIPLET=x64-mingw-dynamic-release
 	-D VCPKG_TARGET_TRIPLET=x64-mingw-dynamic
 	-D WZ_MINGW_DIST_PATH=$(dirname $(command -v c++)) # let install find runtime libs
@@ -58,7 +59,6 @@ cmake=(exec cmake
 	-D WZ_BUILDMANIFEST=true
 	-D WZ_BUILDMANIFEST_PUBLISHER='sect publisher'
 	-D WZ_BUILDMANIFEST_PLATFORM=windows-x64
-
 )
 
 # case $(uname) in

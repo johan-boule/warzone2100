@@ -15,6 +15,9 @@ src=sect
 
 exec vcpkg/vcpkg install \
 	--x-manifest-root=$src \
+	--x-install-root=$src/build/vcpkg_installed \
 	--overlay-ports=$src/.ci/vcpkg/overlay-ports \
+	--overlay-triplets=$src/.ci/vcpkg/overlay-triplets \
 	--host-triplet=x64-mingw-dynamic-release \
-	--triplet=x64-mingw-dynamic
+	--triplet=x64-mingw-dynamic \
+	--clean-after-build
