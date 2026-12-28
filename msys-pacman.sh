@@ -31,7 +31,7 @@ fi
 # Getting the quoting and path translation right is left as an exercice.
 
 unix_packages=(
-	zip
+	#zip # does not work reliably with parallel builds, so instead: winget install GnuWin32.Zip, and manually add to PATH env var.
 )
 
 win_packages=(
