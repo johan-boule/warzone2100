@@ -3,13 +3,24 @@
 		{ "path": "." },
 		{ "path": "../sect",},
 	],
+	"extensions": {
+		"recommendations": [
+			"ms-vscode.cpptools-extension-pack",
+			"llvm-vs-code-extensions.vscode-clangd"
+		],
+	},
 	"settings": {
+		"C_Cpp.intelliSenseEngine": "disabled", // to use clangd instead
+		"cmake.useCMakePresets": "always",
 		"files.exclude": {
 			"**/build": true,
-			"**install": true,
+			"**/install": true,
 		},
-		//"explorer.excludeGitIgnore": true,
-		"cmake.useCMakePresets": "always",
-		"C_Cpp.intelliSenseEngine": "disabled", // to use clangd instead
-	}
+		"files.watcherExclude": {
+			"**/build/**": true,
+			"**/.cache/**": true, // e.g. clangd
+			"**/.pixi/envs/**": true
+		},
+		"explorer.excludeGitIgnore": true,
+	},
 }
