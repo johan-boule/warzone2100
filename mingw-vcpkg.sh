@@ -13,6 +13,9 @@ fi
 
 src=sect
 
+# Note that cmake automatically runs vcpkg install at configure time,
+# So running it manually is unnecessary and risks misalignment with cmake settings.
+
 exec vcpkg/vcpkg install \
 	--x-manifest-root=$src \
 	--x-install-root=$src/build/vcpkg_installed \
