@@ -1,0 +1,15 @@
+{
+	"folders": [
+		{ "path": "." },
+		{ "path": "../sect",},
+	],
+	"settings": {
+		"files.exclude": {
+			"**/build": true,
+			"**install": true,
+		},
+		//"explorer.excludeGitIgnore": true,
+		"cmake.useCMakePresets": "always",
+		"C_Cpp.intelliSenseEngine": "disabled", // to use clangd instead
+	}
+}
