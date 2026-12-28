@@ -60,6 +60,16 @@ cmake=(exec cmake
 	-D WZ_BUILDMANIFEST_PLATFORM=windows-x64
 
 )
+
+# case $(uname) in
+#	(mingw)
+#	(linux)
+# esac
+
+# if [[ -v CI ]]; then
+# else
+# fi
+
 "${cmake[@]}"
 
 exit
