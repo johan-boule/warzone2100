@@ -1,0 +1,189 @@
+{
+	"$schema": "https://cmake.org/cmake/help/latest/_downloads/3e2d73bff478d88a7de0de736ba5e361/schema.json",
+	"version": 13,
+	"cmakeMinimumRequired": {
+		"major": 4,
+		"minor": 5,
+		"patch": 1
+	},
+	"configurePresets": [
+		{
+			"name": "base",
+			"hidden": true,
+			"generator": "Ninja Multi-Config",
+			"binaryDir": "${sourceDir}/build",
+			"installDir": "${sourceDir}/install",
+			"toolchainFile": "${sourceParentDir}/vcpkg/scripts/buildsystems/vcpkg.cmake",
+			"cacheVariables": {
+				"CMAKE_EXPORT_COMPILE_COMMANDS": true,
+				//"CMAKE_C_COMPILER": "clang",
+				//"CMAKE_CXX_COMPILER": "clang++",
+
+				// The following script wrongly hardcodes cmake compiler var to x86_64-w64-mingw32-g++!
+				// Standalone llvm-mingw distribution puts g++ as an alias for clang++ :-(
+				// For msys, this makes no sense as we can install both gcc and clang.
+				// The whole script is useless in our case since we only have one compiler and cmake picks it up.
+				//"VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/.ci/cmake/toolchains/x86_64-w64-mingw32.cmake"
+
+				//"VCPKG_OVERLAY_PORTS": "${sourceDir}/.ci/vcpkg/overlay-ports", // already done by: $src/cmake/WZVcpkgInit.cmake"
+				//"VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/.ci/vcpkg/overlay-triplets", // already done by: $src/cmake/WZVcpkgInit.cmake"
+				"VCPKG_HOST_TRIPLET" : "x64-mingw-dynamic-release",
+				"VCPKG_TARGET_TRIPLET" : "x64-mingw-dynamic",
+				// The following is used during installation as a hint to find and copy the C++ standard library (and its dependencies) to the install directory:
+				//"WZ_MINGW_DIST_PATH" : "$(cygpath --windows $(dirname $(command -v c++)))",
+
+				//"BUILD_SHARED_LIBS": false,
+				"BUILD_TESTING": false,
+
+				"ENABLE_GNS_NETWORK_BACKEND": false,
+				"ENABLE_DOCS": false,
+				"ENABLE_NLS": false,
+				"WZMAPLIB_ENABLE_ZIPIOPROVIDER": false,
+				"WZ_BUILTIN_MODS_CAMCLASSIC": false,
+				"WZ_BUILTIN_MODS_FRACTUREDKINGDOM": false,
+				"WZ_BUILTIN_MODS_RECLAMATION": false,
+				"WZ_DEBUG_GFX_API_LEAKS": false,
+				"WZ_DOWNLOAD_PREBUILT_PACKAGES": true,
+				"WZ_ENABLE_WEBM": false,
+				"WZ_ENABLE_VIDEO_BACKEND_MF": false,
+				"WZ_ENABLE_BACKEND_VULKAN": true,
+				"WZ_ENABLE_BASIS_UNIVERSAL": false,
+				"WZ_ENABLE_WARNINGS": true,
+				"WZ_ENABLE_WARNINGS_AS_ERRORS": false,
+				"WZ_FORCE_MINIMAL_OPUSFILE": true,
+				"WZ_INCLUDE_TERRAIN_HIGH": false,
+				"WZ_PROFILING_NVTX": false,
+				"WZ_USE_STACK_PROTECTION": true,
+
+				"ENABLE_DISCORD": false,
+				//"DISCORD_RPC_APPID": "1586517373287014410"
+
+				"WZ_BUILD_SENTRY": false,
+				//"SENTRY_BACKEND": "crashpad",
+				//"WZ_PROJECT_BUILD": true, // allow sentry to use the DSN
+				//"CMAKE_ASM_MASM_COMPILER": "llvm-ml64", // this is for sentry
+
+				"WZ_DISTRIBUTOR": "sect distributor",
+
+				"WZ_BUILDMANIFEST": true,
+				"WZ_BUILDMANIFEST_PUBLISHER": "sect publisher",
+				"WZ_BUILDMANIFEST_PLATFORM": "windows-x64"
+			}
+		},
+		{
+			"name": "unix",
+			"inherits": "base",
+			"condition": {
+				"type": "notEquals",
+				"lhs": "${hostSystemName}",
+				"rhs": "Windows"
+			}
+		},
+		{
+			"name": "windows",
+			"inherits": "base",
+			"condition": {
+				"type": "equals",
+				"lhs": "${hostSystemName}",
+				"rhs": "Windows"
+			}
+		}
+	],
+	"buildPresets": [
+		{
+			"name": "unix-release",
+			"configurePreset": "unix",
+			"configuration": "Release"
+		},
+		{
+			"name": "unix-debug",
+			"configurePreset": "unix",
+			"configuration": "Debug"
+		},
+		{
+			"name": "windows-release",
+			"configurePreset": "windows",
+			"configuration": "Release"
+		},
+		{
+			"name": "windows-debug",
+			"configurePreset": "windows",
+			"configuration": "Debug"
+		},
+		{
+			"name": "unix-release-install",
+			"inherits": "unix-release",
+			"targets": ["install"]
+		},
+		{
+			"name": "windows-release-install",
+			"inherits": "windows-release",
+			"targets": ["install"]
+		}
+	],
+	"testPresets": [
+		{
+			"name": "base",
+			"hidden": true,
+			"output": {"outputOnFailure": true}
+		},
+		{
+			"name": "unix-debug",
+			"inherits": "base",
+			"configurePreset": "unix",
+			"configuration": "Debug"
+		},
+		{
+			"name": "unix-release",
+			"inherits": "base",
+			"configurePreset": "unix",
+			"configuration": "Release"
+		},
+		{
+			"name": "windows-debug",
+			"inherits": "base",
+			"configurePreset": "windows",
+			"configuration": "Debug"
+		},
+		{
+			"name": "windows-release",
+			"inherits": "base",
+			"configurePreset": "windows",
+			"configuration": "Release"
+		}
+	],
+	"packagePresets": [
+		{
+			"name": "unix-release",
+			"configurePreset": "unix",
+			"configurations": ["Release"],
+			"generators": ["TGZ"]
+		},
+		{
+			"name": "windows-release",
+			"configurePreset": "windows",
+			"configurations": ["Release"],
+			"generators": ["ZIP"]
+		}
+	],
+	"workflowPresets": [
+		{
+			"name": "unix-debug",
+			"steps": [
+				{"type": "configure", "name": "unix"},
+				{"type": "build", "name": "unix-debug"},
+				{"type": "test", "name": "unix-debug"}
+			]
+		},
+		{
+			"name": "unix-release",
+			"steps": [
+				{"type": "configure", "name": "unix"},
+				{"type": "build", "name": "unix-release"},
+				{"type": "test", "name": "unix-release"},
+				{"type": "build", "name": "unix-release-install"},
+				{"type": "package", "name": "unix-release"}
+			]
+		}
+	]
+}

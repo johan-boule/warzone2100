@@ -21,7 +21,8 @@ cmake=(exec cmake -G 'Ninja Multi-Config' -S $src -B $src/build --install-prefix
 	#-D VCPKG_OVERLAY_TRIPLETS=$src/.ci/vcpkg/overlay-triplets # already done by: $src/cmake/WZVcpkgInit.cmake
 	-D VCPKG_HOST_TRIPLET=x64-mingw-dynamic-release
 	-D VCPKG_TARGET_TRIPLET=x64-mingw-dynamic
-	-D WZ_MINGW_DIST_PATH=$(dirname $(command -v c++)) # let install find runtime libs
+	# The following is used during installation as a hint to find and copy the C++ standard library (and its dependencies) to the install directory:
+	#-D WZ_MINGW_DIST_PATH=$(cygpath --windows $(dirname $(command -v c++)))
 
 	#-D BUILD_SHARED_LIBS=false
 	-D BUILD_TESTING=false

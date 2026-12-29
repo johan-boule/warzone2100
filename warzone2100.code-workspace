@@ -12,6 +12,10 @@
 	"settings": {
 		"C_Cpp.intelliSenseEngine": "disabled", // to use clangd instead
 		"cmake.useCMakePresets": "always",
+		"cmake.allowCommentsInPresetsFile": true,
+		"json.schemaDownload.trustedDomains": {
+			"https://cmake.org": true
+		},
 		"files.exclude": {
 			"**/build": true,
 			"**/install": true,
