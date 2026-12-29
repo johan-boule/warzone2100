@@ -6,7 +6,7 @@ cd ${BASH_SOURCE%/*}/..
 
 src=$PWD/sect
 
-cmake=(cmake -G 'Ninja Multi-Config' -S $src -B $src/build --install-prefix=$src/install
+cmake=(cmake -G 'Ninja Multi-Config' -S $src -B $src/build --install-prefix $src/install
 	#-D CMAKE_C_COMPILER=cc
 	#-D CMAKE_CXX_COMPILER=c++
 	-D CMAKE_EXPORT_COMPILE_COMMANDS=true
