@@ -16,18 +16,6 @@
 			"toolchainFile": "${sourceParentDir}/vcpkg/scripts/buildsystems/vcpkg.cmake",
 			"cacheVariables": {
 				"CMAKE_EXPORT_COMPILE_COMMANDS": true,
-				// The following script wrongly hardcodes cmake compiler var to x86_64-w64-mingw32-g++!
-				// Standalone llvm-mingw distribution puts g++ as an alias for clang++ :-(
-				// For msys, this makes no sense as we can install both gcc and clang.
-				//"VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/.ci/cmake/toolchains/x86_64-w64-mingw32.cmake"
-
-				//"VCPKG_OVERLAY_PORTS": "${sourceDir}/.ci/vcpkg/overlay-ports", // already done by: $src/cmake/WZVcpkgInit.cmake"
-				//"VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/.ci/vcpkg/overlay-triplets", // already done by: $src/cmake/WZVcpkgInit.cmake"
-				"VCPKG_HOST_TRIPLET" : "x64-mingw-dynamic-release",
-				"VCPKG_TARGET_TRIPLET" : "x64-mingw-dynamic",
-				// The following is used during installation as a hint to find and copy the C++ standard library (and its dependencies) to the install directory:
-				//"WZ_MINGW_DIST_PATH" : "$(cygpath --windows $(dirname $(command -v c++)))",
-
 				//"BUILD_SHARED_LIBS": false,
 				"BUILD_TESTING": false,
 
@@ -67,6 +55,13 @@
 			}
 		},
 		{
+			"name": "ci",
+			"inherits": "base",
+			"cacheVariables": {
+				"WZ_ENABLE_WARNINGS_AS_ERRORS": true
+			}
+		},
+		{
 			"name": "unix",
 			"inherits": "base",
 			"condition": {
@@ -82,6 +77,20 @@
 				"type": "equals",
 				"lhs": "${hostSystemName}",
 				"rhs": "Windows"
+			},
+			"toolchainFile": "${sourceParentDir}/vcpkg/scripts/buildsystems/vcpkg.cmake",
+			"cacheVariables": {
+				// The following script wrongly hardcodes cmake compiler var to x86_64-w64-mingw32-g++!
+				// Standalone llvm-mingw distribution puts g++ as an alias for clang++ :-(
+				// For msys, this makes no sense as we can install both gcc and clang.
+				//"VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/.ci/cmake/toolchains/x86_64-w64-mingw32.cmake"
+
+				//"VCPKG_OVERLAY_PORTS": "${sourceDir}/.ci/vcpkg/overlay-ports", // already done by: $src/cmake/WZVcpkgInit.cmake"
+				//"VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/.ci/vcpkg/overlay-triplets", // already done by: $src/cmake/WZVcpkgInit.cmake"
+				"VCPKG_HOST_TRIPLET" : "x64-mingw-dynamic-release",
+				"VCPKG_TARGET_TRIPLET" : "x64-mingw-dynamic"
+				// The following is used during installation as a hint to find and copy the C++ standard library (and its dependencies) to the install directory:
+				//"WZ_MINGW_DIST_PATH" : "$(cygpath --windows $(dirname $(command -v c++)))",
 			}
 		}
 	],
