@@ -7,11 +7,8 @@ cd ${BASH_SOURCE%/*}/..
 src=$PWD/sect
 
 cmake=(cmake -G 'Ninja Multi-Config' -S $src -B $src/build --install-prefix $src/install
-	#-D CMAKE_C_COMPILER=cc
-	#-D CMAKE_CXX_COMPILER=c++
 	-D CMAKE_EXPORT_COMPILE_COMMANDS=true
 	#-D BUILD_SHARED_LIBS=false
-
 	-D WZ_DISTRIBUTOR='sect distributor'
 )
 
@@ -29,11 +26,9 @@ case $(uname --kernel-name) in
 		os=windows
 		cmake+=(
 			--toolchain $PWD/vcpkg/scripts/buildsystems/vcpkg.cmake
-
 			# The following script wrongly hardcodes cmake compiler var to $arch-w64-mingw32-g++!
 			# Standalone llvm-mingw distribution puts g++ as an alias for clang++ :-(
 			# For msys, this makes no sense as we can install both gcc and clang.
-			# The whole script is useless in our case since we only have one compiler and cmake picks it up.
 			#-D VCPKG_CHAINLOAD_TOOLCHAIN_FILE=$src/.ci/cmake/toolchains/$arch-w64-mingw32.cmake
 
 			#-D VCPKG_OVERLAY_PORTS=$src/.ci/vcpkg/overlay-ports # already done by: $src/cmake/WZVcpkgInit.cmake
@@ -49,7 +44,6 @@ esac
 if [[ -v CI ]]; then
 	cmake+=(
 		-D BUILD_TESTING=true
-
 		-D ENABLE_GNS_NETWORK_BACKEND=true
 		-D ENABLE_DOCS=true
 		-D ENABLE_NLS=true
@@ -85,7 +79,6 @@ if [[ -v CI ]]; then
 else
 	cmake+=(
 		-D BUILD_TESTING=false
-
 		-D ENABLE_GNS_NETWORK_BACKEND=false
 		-D ENABLE_DOCS=false
 		-D ENABLE_NLS=false
@@ -106,7 +99,6 @@ else
 		-D WZ_PROFILING_NVTX=false
 		-D WZ_USE_STACK_PROTECTION=true
 		-D WZMAPLIB_ENABLE_ZIPIOPROVIDER=false
-
 		-D ENABLE_DISCORD=false
 		-D WZ_BUILD_SENTRY=false
 		-D WZ_BUILDMANIFEST=false

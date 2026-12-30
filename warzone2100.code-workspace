@@ -11,8 +11,10 @@
 	},
 	"settings": {
 		"C_Cpp.intelliSenseEngine": "disabled", // to use clangd instead
+		"cmake.autoSelectActiveFolder": false, // avoid auto-switching the folder based on the currently opened file
+		"cmake.defaultActiveFolder": "sect",
+		"cmake.useVsDeveloperEnvironment": "never",
 		"cmake.useCMakePresets": "always",
-		"cmake.allowCommentsInPresetsFile": true,
 		"json.schemaDownload.trustedDomains": {
 			"https://cmake.org": true
 		},

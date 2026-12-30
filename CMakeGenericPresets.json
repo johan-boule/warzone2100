@@ -16,13 +16,9 @@
 			"toolchainFile": "${sourceParentDir}/vcpkg/scripts/buildsystems/vcpkg.cmake",
 			"cacheVariables": {
 				"CMAKE_EXPORT_COMPILE_COMMANDS": true,
-				//"CMAKE_C_COMPILER": "clang",
-				//"CMAKE_CXX_COMPILER": "clang++",
-
 				// The following script wrongly hardcodes cmake compiler var to x86_64-w64-mingw32-g++!
 				// Standalone llvm-mingw distribution puts g++ as an alias for clang++ :-(
 				// For msys, this makes no sense as we can install both gcc and clang.
-				// The whole script is useless in our case since we only have one compiler and cmake picks it up.
 				//"VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/.ci/cmake/toolchains/x86_64-w64-mingw32.cmake"
 
 				//"VCPKG_OVERLAY_PORTS": "${sourceDir}/.ci/vcpkg/overlay-ports", // already done by: $src/cmake/WZVcpkgInit.cmake"
