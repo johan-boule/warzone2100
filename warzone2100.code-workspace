@@ -13,7 +13,8 @@
 		"C_Cpp.intelliSenseEngine": "disabled", // to use clangd instead
 		"cmake.autoSelectActiveFolder": false, // avoid auto-switching the folder based on the currently opened file
 		"cmake.defaultActiveFolder": "sect",
-		"cmake.useVsDeveloperEnvironment": "never",
+		"cmake.exclude": ["${workspaceFolder:bohan}"], // exclusion needs ${workspaceFolder:name} for folder "." without name
+		"cmake.useVsDeveloperEnvironment": "never", // do not inject msvc env vars before invoking cmake, so that compilers from PATH env var are not overridden
 		"cmake.useCMakePresets": "always",
 		"json.schemaDownload.trustedDomains": {
 			"https://cmake.org": true
