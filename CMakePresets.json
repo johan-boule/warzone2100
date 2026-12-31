@@ -6,7 +6,7 @@
 		"minor": 5,
 		"patch": 1
 	},
-	"include": ["CMake${hostSystemName}Presets.json"],
+	"include": ["CMakePresets/${hostSystemName}.json"],
 	"configurePresets": [
 		{
 			"name": "ci",
