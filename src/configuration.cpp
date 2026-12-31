@@ -71,7 +71,7 @@
 #include "3rdparty/INIReaderWriter.h"
 #include "3rdparty/gsl_finally.h"
 
-#include <fmt/core.h>
+#include <fmt/format.h>
 
 // ////////////////////////////////////////////////////////////////////////////
 
