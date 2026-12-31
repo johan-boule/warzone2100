@@ -8,91 +8,18 @@
 	},
 	"include": ["CMake${hostSystemName}Presets.json"],
 	"configurePresets": [
-
-
-
-/*
-Invert the hierarchy with leaf presets. Instead of one preset conditionally
-inheriting from OS/compiler bases, define shared configuration in hidden base
-presets (base-debug, base-release), and create small, platform-specific leaf
-presets (windows-debug, linux-debug) with mutually exclusive condition blocks
-that inherit from those shared bases.
-*/
-
-
-
 		{
-			"name": "unix",
-			"condition": {
-				"type": "notEquals",
-				"lhs": "${hostSystemName}",
-				"rhs": "Windows"
-			},
-			"inherits": "base"
-		},
-		{
-			"name": "windows",
-			"condition": {
-				"type": "equals",
-				"lhs": "${hostSystemName}",
-				"rhs": "Windows"
-			},
+			"name": "ci",
 			"inherits": "base",
-			"toolchainFile": "${sourceParentDir}/vcpkg/scripts/buildsystems/vcpkg.cmake",
-			"cacheVariables": {
-				// The following script wrongly hardcodes cmake compiler var to x86_64-w64-mingw32-g++!
-				// Standalone llvm-mingw distribution puts g++ as an alias for clang++ :-(
-				// For msys, this makes no sense as we can install both gcc and clang.
-				//"VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/.ci/cmake/toolchains/x86_64-w64-mingw32.cmake"
-
-				//"VCPKG_OVERLAY_PORTS": "${sourceDir}/.ci/vcpkg/overlay-ports", // already done by: $src/cmake/WZVcpkgInit.cmake"
-				//"VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/.ci/vcpkg/overlay-triplets", // already done by: $src/cmake/WZVcpkgInit.cmake"
-				"VCPKG_HOST_TRIPLET" : "x64-mingw-dynamic-release",
-				"VCPKG_TARGET_TRIPLET" : "x64-mingw-dynamic"
-				// The following is used during installation as a hint to find and copy the C++ standard library (and its dependencies) to the install directory:
-				//"WZ_MINGW_DIST_PATH" : "$(cygpath --windows $(dirname $(command -v c++)))",
-			}
-		},
-		{
-			"name": "base",
-			"hidden": true,
 			"generator": "Ninja Multi-Config",
 			"binaryDir": "${sourceDir}/build",
 			"installDir": "${sourceDir}/install",
+			"$comment": [
+				"WZ_PROJECT_BUILD is used to allow sentry to use the DSN"
+			],
 			"cacheVariables": {
 				"CMAKE_EXPORT_COMPILE_COMMANDS": true,
 				"BUILD_SHARED_LIBS": null,
-				"BUILD_TESTING": false,
-				"ENABLE_DOCS": false,
-				"ENABLE_NLS": false,
-				"ENABLE_GNS_NETWORK_BACKEND": false,
-				"ENABLE_DISCORD": false,
-				"WZ_ENABLE_WARNINGS": false,
-				"WZ_ENABLE_WARNINGS_AS_ERRORS": false,
-				"WZ_ENABLE_WEBM": false,
-				"WZ_ENABLE_VIDEO_BACKEND_MF": false,
-				"WZ_ENABLE_BACKEND_VULKAN": true,
-				"WZ_ENABLE_BASIS_UNIVERSAL": false,
-				"WZ_USE_STACK_PROTECTION": true,
-				"WZ_BUILD_SENTRY": false,
-				"WZ_DISTRIBUTOR": "sect distributor",
-				"WZ_BUILDMANIFEST": false,
-				"WZ_BUILTIN_MODS_CAMCLASSIC": false,
-				"WZ_BUILTIN_MODS_FRACTUREDKINGDOM": false,
-				"WZ_BUILTIN_MODS_RECLAMATION": false,
-				"WZ_INCLUDE_TERRAIN_HIGH": false,
-				"WZ_FORCE_MINIMAL_OPUSFILE": true,
-				"WZ_DOWNLOAD_PREBUILT_PACKAGES": true,
-				"WZ_DEBUG_GFX_API_LEAKS": false,
-				"WZ_PROFILING_NVTX": false,
-				"WZMAPLIB_ENABLE_ZIPIOPROVIDER": false
-			}
-		},
-		{
-			"name": "base-ci",
-			"hidden": true,
-			"inherits": "base",
-			"cacheVariables": {
 				"BUILD_TESTING": true,
 				"ENABLE_DOCS": true,
 				"ENABLE_NLS": true,
@@ -103,11 +30,13 @@ that inherit from those shared bases.
 				"WZ_ENABLE_WARNINGS_AS_ERRORS": true,
 				"WZ_ENABLE_WEBM": true,
 				"WZ_ENABLE_VIDEO_BACKEND_MF": true,
+				"WZ_ENABLE_BACKEND_VULKAN": true,
 				"WZ_ENABLE_BASIS_UNIVERSAL": true,
 				"WZ_USE_STACK_PROTECTION": true,
 				"WZ_BUILD_SENTRY": true,
 				"SENTRY_BACKEND": "crashpad",
-				"WZ_PROJECT_BUILD": true, // allow sentry to use the DSN
+				"WZ_PROJECT_BUILD": true,
+				"WZ_DISTRIBUTOR": "sect distributor",
 				"WZ_BUILDMANIFEST": true,
 				"WZ_BUILDMANIFEST_PUBLISHER": "sect publisher",
 				"WZ_BUILTIN_MODS_CAMCLASSIC": true,
@@ -115,66 +44,58 @@ that inherit from those shared bases.
 				"WZ_BUILTIN_MODS_RECLAMATION": true,
 				"WZ_INCLUDE_TERRAIN_HIGH": true,
 				"WZ_FORCE_MINIMAL_OPUSFILE": true,
+				"WZ_DOWNLOAD_PREBUILT_PACKAGES": true,
+				"WZ_DEBUG_GFX_API_LEAKS": false,
+				"WZ_PROFILING_NVTX": false,
 				"WZMAPLIB_ENABLE_ZIPIOPROVIDER": true
 			}
 		},
 		{
-			"name": "unix-ci",
-			"condition": {
-				"type": "notEquals",
-				"lhs": "${hostSystemName}",
-				"rhs": "Windows"
-			},
-			"inherits": ["base-ci", "unix"],
+			"name": "dev",
+			"inherits": "ci",
 			"cacheVariables": {
-				"WZ_BUILDMANIFEST_PLATFORM": "linux-x64"
+				"ENABLE_DOCS": false,
+				"ENABLE_NLS": false,
+				"ENABLE_GNS_NETWORK_BACKEND": false,
+				"ENABLE_DISCORD": false,
+				"DISCORD_RPC_APPID": null,
+				"WZ_ENABLE_WARNINGS": false,
+				"WZ_ENABLE_WARNINGS_AS_ERRORS": false,
+				"WZ_ENABLE_WEBM": false,
+				"WZ_ENABLE_VIDEO_BACKEND_MF": false,
+				"WZ_ENABLE_BASIS_UNIVERSAL": false,
+				"WZ_USE_STACK_PROTECTION": false,
+				"WZ_BUILD_SENTRY": false,
+				"SENTRY_BACKEND": null,
+				"CMAKE_ASM_MASM_COMPILER": null,
+				"WZ_PROJECT_BUILD": null,
+				"WZ_BUILDMANIFEST": false,
+				"WZ_BUILDMANIFEST_PUBLISHER": null,
+				"WZ_BUILDMANIFEST_PLATFORM": null,
+				"WZ_BUILTIN_MODS_CAMCLASSIC": false,
+				"WZ_BUILTIN_MODS_FRACTUREDKINGDOM": false,
+				"WZ_BUILTIN_MODS_RECLAMATION": false,
+				"WZ_INCLUDE_TERRAIN_HIGH": false,
+				"WZ_FORCE_MINIMAL_OPUSFILE": false,
+				"WZMAPLIB_ENABLE_ZIPIOPROVIDER": false
 			}
-		},
-		{
-			"name": "windows-ci",
-			"condition": {
-				"type": "equals",
-				"lhs": "${hostSystemName}",
-				"rhs": "Windows"
-			},
-			"inherits": ["base-ci", "windows"],
-			"cacheVariables": {
-				"WZ_BUILDMANIFEST_PLATFORM": "windows-x64",
-				"CMAKE_ASM_MASM_COMPILER": "llvm-ml64" // this is for sentry
-			}
-		},
+		}
 	],
 	"buildPresets": [
 		{
-			"name": "unix-release",
-			"configurePreset": "unix",
-			"configuration": "Release"
-		},
-		{
-			"name": "unix-debug",
-			"configurePreset": "unix",
+			"name": "debug",
+			"configurePreset": "dev",
 			"configuration": "Debug"
 		},
 		{
-			"name": "windows-release",
-			"configurePreset": "windows",
+			"name": "release",
+			"configurePreset": "dev",
 			"configuration": "Release"
 		},
 		{
-			"name": "windows-debug",
-			"configurePreset": "windows",
-			"configuration": "Debug"
-		},
-		{
-			"name": "unix-ci",
-			"inherits": "unix-release",
-			"configurePreset": "unix-ci",
-			"targets": ["install"]
-		},
-		{
-			"name": "windows-ci",
-			"inherits": "windows-release",
-			"configurePreset": "windows-ci",
+			"name": "ci",
+			"configurePreset": "ci",
+			"configuration": "Release",
 			"targets": ["install"]
 		}
 	],
@@ -185,61 +106,54 @@ that inherit from those shared bases.
 			"output": {"outputOnFailure": true}
 		},
 		{
-			"name": "unix-debug",
+			"name": "debug",
 			"inherits": "base",
-			"configurePreset": "unix-ci",
+			"configurePreset": "dev",
 			"configuration": "Debug"
 		},
 		{
-			"name": "unix-release",
+			"name": "release",
 			"inherits": "base",
-			"configurePreset": "unix-ci",
+			"configurePreset": "dev",
 			"configuration": "Release"
 		},
 		{
-			"name": "windows-debug",
+			"name": "ci",
 			"inherits": "base",
-			"configurePreset": "windows-ci",
-			"configuration": "Debug"
-		},
-		{
-			"name": "windows-release",
-			"inherits": "base",
-			"configurePreset": "windows-ci",
+			"configurePreset": "ci",
 			"configuration": "Release"
 		}
 	],
 	"packagePresets": [
 		{
-			"name": "unix",
-			"configurePreset": "unix-ci",
-			"configurations": ["Release"],
-			"generators": ["TGZ"]
-		},
-		{
-			"name": "windows",
-			"configurePreset": "windows-ci",
-			"configurations": ["Release"],
-			"generators": ["ZIP"]
+			"name": "ci",
+			"inherits": "base",
+			"configurePreset": "ci",
+			"configurations": ["Release"]
 		}
 	],
 	"workflowPresets": [
 		{
-			"name": "unix",
+			"name": "debug",
 			"steps": [
-				{"type": "configure", "name": "unix-ci"},
-				{"type": "build", "name": "unix-ci"}
-				//{"type": "test", "name": "unix-release"},
-				//{"type": "package", "name": "unix"}
+				{"type": "configure", "name": "dev"},
+				{"type": "build", "name": "debug"}
 			]
 		},
 		{
-			"name": "windows",
+			"name": "release",
 			"steps": [
-				{"type": "configure", "name": "windows-ci"},
-				{"type": "build", "name": "windows-ci"}
-				//{"type": "test", "name": "windows-release"},
-				//{"type": "package", "name": "windows"}
+				{"type": "configure", "name": "dev"},
+				{"type": "build", "name": "release"}
+			]
+		},
+		{
+			"name": "ci",
+			"steps": [
+				{"type": "configure", "name": "ci"},
+				{"type": "build", "name": "ci"},
+				{"type": "test", "name": "ci"},
+				{"type": "package", "name": "ci"}
 			]
 		}
 	]

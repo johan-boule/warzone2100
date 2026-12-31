@@ -1,0 +1,19 @@
+{
+	"version": 13,
+	"configurePresets": [
+		{
+			"name": "base",
+			"hidden": true,
+			"cacheVariables": {
+				"WZ_BUILDMANIFEST_PLATFORM": "linux-x64"
+			}
+		}
+	],
+	"packagePresets": [
+		{
+			"name": "base",
+			"hidden": true,
+			"generators": ["TGZ"]
+		}
+	]
+}
