@@ -5,16 +5,30 @@
 	],
 	"extensions": {
 		"recommendations": [
-			"ms-vscode.cpptools-extension-pack",
-			"llvm-vs-code-extensions.vscode-clangd"
+			//"ms-vscode.cpptools-extension-pack",
+			"ms-vscode.cmake-tools",
+			"llvm-vs-code-extensions.vscode-clangd",
+			"llvm-vs-code-extensions.lldb-dap"
 		],
+		"unwantedRecommendations": [
+			//"ms-vscode.cpptools-extension-pack"
+			"ms-vscode.cpptools",
+		]
+
 	},
 	"settings": {
-		"C_Cpp.intelliSenseEngine": "disabled", // to use clangd instead
-		"cmake.autoSelectActiveFolder": false, // avoid auto-switching the folder based on the currently opened file
-		"cmake.defaultActiveFolder": "sect",
-		"cmake.exclude": ["${workspaceFolder:bohan}"], // exclusion needs ${workspaceFolder:name} for folder "." without name
+		"C_Cpp.intelliSenseEngine": "disabled", // disable to use clangd instead of edg
 		"cmake.useVsDeveloperEnvironment": "never", // do not inject msvc env vars before invoking cmake, so that compilers from PATH env var are not overridden
+		"cmake.debugConfig": {
+			"type": "lldb-dap",
+		},
+		"cmake.defaultActiveFolder": "sect",
+		"cmake.autoSelectActiveFolder": false, // avoid auto-switching the folder based on the currently opened file
+		"cmake.exclude": ["${workspaceFolder:bohan}"], // exclusion needs ${workspaceFolder:name} for folder "." without name
+		"cmake.configureOnOpen": false,
+		"cmake.configureOnEdit": false,
+		"cmake.automaticReconfigure": false,
+		"cmake.skipConfigureIfCachePresent": true,
 		"cmake.useCMakePresets": "always",
 		"json.schemaDownload.trustedDomains": {
 			"https://cmake.org": true
