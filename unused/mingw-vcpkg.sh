@@ -2,7 +2,7 @@
 
 set -eu
 
-cd ${BASH_SOURCE%/*}/..
+cd ${BASH_SOURCE%/*}/../..
 
 if [[ ! -e vcpkg ]]; then
 	git clone https://github.com/microsoft/vcpkg.git

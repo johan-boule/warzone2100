@@ -2,7 +2,7 @@
 
 set -eu
 
-cd ${BASH_SOURCE%/*}/..
+cd ${BASH_SOURCE%/*}/../..
 
 src=$PWD/master
 
