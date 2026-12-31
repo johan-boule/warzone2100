@@ -11,7 +11,7 @@ if [[ ! -e vcpkg/vcpkg.exe ]]; then
 	vcpkg/bootstrap-vcpkg.sh
 fi
 
-src=sect
+src=master
 
 # Note that cmake automatically runs vcpkg install at configure time,
 # So running it manually is unnecessary and risks misalignment with cmake settings.

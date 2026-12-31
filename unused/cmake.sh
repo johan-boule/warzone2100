@@ -4,7 +4,7 @@ set -eu
 
 cd ${BASH_SOURCE%/*}/..
 
-src=$PWD/sect
+src=$PWD/master
 
 cmake=(cmake -G 'Ninja Multi-Config' -S $src -B $src/build --install-prefix $src/install)
 declare -A cmake_cache_vars

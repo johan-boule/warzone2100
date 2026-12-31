@@ -1,7 +1,7 @@
 {
 	"folders": [
 		{ "path": "." },
-		{ "path": "../sect",},
+		{ "path": "../master",},
 	],
 	"extensions": {
 		"recommendations": [
@@ -22,7 +22,7 @@
 		"cmake.debugConfig": {
 			"type": "lldb-dap",
 		},
-		"cmake.defaultActiveFolder": "sect",
+		"cmake.defaultActiveFolder": "master",
 		"cmake.autoSelectActiveFolder": false, // avoid auto-switching the folder based on the currently opened file
 		"cmake.exclude": ["${workspaceFolder:bohan}"], // exclusion needs ${workspaceFolder:name} for folder "." without name
 		"cmake.configureOnOpen": false,
