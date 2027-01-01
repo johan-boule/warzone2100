@@ -257,16 +257,3 @@ index 8abfcd40a..da05989b5 100644
  #include <fmt/format.h>
  #include <fmt/xchar.h>
  
-diff --git a/vcpkg.json b/vcpkg.json
-index 08df05feb..c857adead 100644
---- a/vcpkg.json
-+++ b/vcpkg.json
-@@ -1,7 +1,7 @@
- {
- 	"name": "warzone2100",
- 	"version-string": "master-branch",
--	"builtin-baseline": "86ca3afa1af6ac43be1ecebd4245aa129a82b278",
-+	"builtin-baseline": "84281172fbfc99aa9f24eb48f67009c6a777f228",
- 	"dependencies": [
- 		"physfs",
- 		{
