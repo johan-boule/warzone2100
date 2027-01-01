@@ -800,8 +800,6 @@ include_directories(SYSTEM "3rdparty/glm")
 
 SET(STDC_HEADERS ON)
 
-include(cmake/version.cmake)
-
 SET(PACKAGE "warzone2100${WZ_OUTPUT_NAME_SUFFIX}")
 SET(PACKAGE_BUGREPORT http://warzone2100.retropaganda.info)
 SET(PACKAGE_NAME "Warzone 2100")

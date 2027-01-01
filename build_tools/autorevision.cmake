@@ -673,8 +673,6 @@ else()
 	message( FATAL_ERROR "No repo, cache, or other data source detected." )
 endif()
 
-include(cmake/version.cmake)
-
 # VAROUT output is handled here
 if(DEFINED VAROUT)
 	message( STATUS "VCS_TYPE=${VCS_TYPE}" )
