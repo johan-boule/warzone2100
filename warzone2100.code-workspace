@@ -2,6 +2,7 @@
 	"folders": [
 		{ "path": "." },
 		{ "path": "../master",},
+		{ "path": "../sect",},
 	],
 	"extensions": {
 		"recommendations": [
@@ -18,6 +19,9 @@
 	},
 	"settings": {
 		"C_Cpp.intelliSenseEngine": "disabled", // disable to use clangd instead of edg
+		"clangd.arguments": [
+			"--compile-commands-dir=${workspaceFolder}/build"
+		],
 		"cmake.useVsDeveloperEnvironment": "never", // do not inject msvc env vars before invoking cmake, so that compilers from PATH env var are not overridden
 		"cmake.debugConfig": {
 			"type": "lldb-dap",
