@@ -7,9 +7,9 @@
  "origin": "github.com/Warzone2100/warzone2100",
  "platform": "windows-x64",
  "artifacts": {
-  "exe": { "sha256": "2b78f95c498e84e9a39b71a4f6b1a652218e621fdbf6cd0628d339021e46488f", "size": 569653760 },
-  "base.wz": { "sha256": "6e8bfd6b63b471df0044ddd66fc2f5029b38eaf1fbc3f293c961cbe782eba5b7", "size": 197815305 },
-  "mp.wz": { "sha256": "a6ffb822628b52a57ce7c01582a1961de64ad13bd1c33735c6c01809132ce349", "size": 10626688 }
+  "exe": { "sha256": "760b515daf1c64a13b6c7ccef890665a3d1ddc055a4e1bf8a98c5ffc99adcd87", "size": 31597056 },
+  "base.wz": { "sha256": "4d7d010ea152aa2915cc4abf6ed175a9eb61d1b71cf8989c8593a0de952efd69", "size": 126682758 },
+  "mp.wz": { "sha256": "9da638d0f0ff0ceaaaed1d1cc87fdf383262e901a6aee14f9e0fed32d589c95d", "size": 10954771 }
  },
  "attribution": {
   "notice": "This file identifies a build of Warzone 2100, a free and open-source game, developed by the Warzone 2100 Project @ https://github.com/Warzone2100",
