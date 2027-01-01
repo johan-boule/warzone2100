@@ -1,0 +1,29 @@
+{
+	"url": "POST /api/v1/game",
+	"headers": {
+		"host": "warzone2100.retropaganda.info",
+		"user-agent": "Warzone2100/4.7.0 (compatible; +https: //github.com/Warzone2100/warzone2100)",
+		"origin": "wz2100: //wz2100.net",
+		"referer": "https: //github.com/Warzone2100/warzone2100?wz_internal=mp.host"
+	},
+	"body": {
+		"motd": "Welcome to the confederated Warzone 2100 lobby server\nGame stats at https://warzone2100.retropaganda.info",
+		"games": [
+			{
+				"v": "master c94f189",
+				"netv": [
+					4256,
+					23450
+				],
+				"build": {
+					"schema": 1,
+					"v": "sect 99ca0ee",
+					"p": "Windows",
+					"d": "sect distributor",
+					"git": { "c": "99ca0eea3f393417bee244607f5f7e659bcf5b73", "m": true },
+					"exe": { "p": "k", "size": 569652224, "hashes": "[Object]" }
+				}
+			}
+		]
+	}
+}

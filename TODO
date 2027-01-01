@@ -1,0 +1,149 @@
+remove WZ_BUILDMANIFEST_PLATFORM from cache since it's actually autodetected (but maybe amd64 vs x64)
+
+port my tcp error handling to prevent infinite loop with 100% cpu usage
+
+host requirements:
+	override version for netcode and replay
+	headless spectator
+	hosting options defaults
+	hosting options load and save config
+	cmd intf lobby off + redirect limit
+	cmd intf lobby renew
+	cmd intf swap
+	remove mute kick ban makespec
+	hostexit in help
+	room status locked as spec
+
+improved client:
+	remove trusted lobby
+	lobby default url
+	lobby join confederate url
+	rating url config
+	rating async load
+	rating apply local
+	rating apply host send
+	rating tooltip
+	window resize
+	disable update manager
+	disable sentry
+	disable binary signing
+	build info as external data
+	simple ci
+	fix basiu reexec
+	remove CoC, contrib and issue template
+	copyright
+	AUTHORS
+	COPYING
+	replace wz2100.net, net.wz2100 and "Project"
+	about box two links
+
+Delete the following useless call to lobby:
+	bool LobbyServerHostingHandlerImpl::checkJoinRequest(const JoinRequest& joinRequest, CheckJoinRequestResultHandler resultHandler)
+		auto request = buildBaseHostingURLDataRequest();
+		addHostAuthorization(request, hostGameCtx);
+		request.url = buildLobbyRequestBaseUrl(lobbyServerAddress) + "/api/v1/game/" + hostGameCtx.gameId + "/check-join-request";
+
+deps:
+	data https://github.com/Warzone2100/data-texpages data/base/texpages
+	data https://github.com/Warzone2100/data-terrain-classic data/terrain_overrides/classic
+	data https://github.com/Warzone2100/data-terrain-high data/terrain_overrides/high
+	data https://github.com/Warzone2100/data-music-opus data/music
+	data https://github.com/Warzone2100/data-fonts data/fonts
+	data https://github.com/Warzone2100/reclamation data/mods/campaign/reclamation
+	data https://github.com/Warzone2100/fractured-kingdom data/mods/campaign/fractured-kingdom
+	data https://github.com/Warzone2100/wz-sequences
+	tool https://github.com/Warzone2100/maptools-cli tools/maptools-cli
+		A command-line utility to work with Warzone 2100 map formats
+		A CLI for converting Warzone 2100 maps between different map formats, extracting information, and generating preview images.
+		Convert a map from one format to another
+		Generate a map preview PNG
+		Extract info / stats from a map package
+		I don't know why brought as a submodule as it's not used for building.
+	tool https://github.com/Warzone2100/blender-pie-addon
+		Blender Import-Export add-on for Warzone 2100's .pie file format
+		in python
+		I don't know why brought as a submodule as it's not used for building.
+	tool https://github.com/BinomialLLC/basis_universal
+		Basis Universal GPU Texture Codec
+		simplify the encoding and efficient distribution of portable LDR and HDR GPU texture, image, and short texture video content in a way that is compatible with any GPU or rendering/graphics API
+		In Conan but as a lib only?
+	lib https://github.com/Warzone2100/quickjs-wz
+		QuickJS, with patches required by Warzone 2100. See the original at: https://bellard.org/quickjs
+	lib https://github.com/past-due/launchinfo
+		used by:
+			src/wzpropertyproviders.cpp:#include <LaunchInfo.h>
+			src/main.cpp:#include <LaunchInfo.h>
+			lib/ivis_opengl/textdraw.cpp:#include <LaunchInfo.h>
+			lib/exceptionhandler/exceptionhandler.cpp:#include <LaunchInfo.h>
+			lib/exceptionhandler/dumpinfo.cpp:#include <LaunchInfo.h>
+		provides path to /proc/self/exe and getppid()
+		no reason for separate repo! it's just one .cpp and one .h
+		plus there exist portable libs for that
+	lib https://github.com/past-due/discord-rpc.git
+		lib https://github.com/Tencent/rapidjson.git
+		lib https://github.com/past-due/EmbeddedJSONSignature
+			used by: integrations/wzdiscordrpc.cpp:#include <EmbeddedJSONSignature.h>
+			no reason for separate repo! it's just one .cpp and one .h
+	lib https://github.com/g-truc/glm
+		used in many places
+		OpenGL Mathematics (GLM) is a header only C++ mathematics library for graphics software based on the OpenGL Shading Language (GLSL) specifications.
+		In Conan
+	lib https://github.com/TartanLlama/expected
+		used by:
+			lib/netplay/netplay.cpp:#include <tl/expected.hpp>
+			lib/netplay/net_result.h:#include <tl/expected.hpp>
+		Now in C++23. preferred way to represent object which will either have an expected value, or an unexpected value giving information about why something failed.
+		Available on Vcpkg, Conan and build2.
+		In Conan
+	lib https://github.com/HowardHinnant/date
+		used by: no usage found
+		Now in C++20. Slightly modified versions of "date.h" and "tz.h" were voted into the C++20 working draft
+	lib https://github.com/google/re2
+		used by: lib/netplay/netpermissions.cpp:#include <re2/re2.h>
+		Now in C++11. pretty sure this one usage can be rewritten with C++11 std::regex
+		In Conan
+	lib https://github.com/nemtrif/utfcpp
+		used by: lib/framework/wzstring.cpp:#include <utfcpp/source/utf8.h>
+		C++98 compatible generic library in order to handle UTF-8 encoded strings
+		In Conan
+	lib https://github.com/JuliaStrings/utf8proc
+		used by: lib/framework/wzstring.cpp:#include <utf8proc/utf8proc.h>
+		provides Unicode normalization
+		In Conan
+	lib https://github.com/SRombauts/SQLiteCpp
+		In Conan
+	lib https://github.com/fmtlib/fmt
+		In Conan
+	lib https://github.com/xiph/opusfile
+		In Conan
+	lib https://github.com/cameron314/readerwriterqueue
+		A single-producer, single-consumer lock-free queue for C++
+		3 .h files only
+		In Conan
+	lib https://github.com/Warzone2100/GameNetworkingSockets forked from ValveSoftware/GameNetworkingSockets
+		Reliable & unreliable messages over UDP. Robust message fragmentation & reassembly. P2P networking / NAT traversal. Encryption.
+		In Conan
+	lib https://github.com/paullouisageneau/libplum
+		used by: lib/netplay/port_mapping_manager_impl_libplum.cpp:#include <plum/plum.h>
+		Multi-protocol Port Mapping client library
+		Not in Conan
+	lib https://github.com/miniupnp/miniupnp
+		used by: lib/netplay/port_mapping_manager_impl_miniupnpc.cpp:#include <miniupnpc.h>
+		The MiniUPnP project offers software which supports the UPnP Internet Gateway Device (IGD) specifications.
+		In Conan
+	build https://github.com/past-due/innohelperscripts
+		Additional helper scripts for Inno Setup installs
+		no reason for separate repo! it's just a few .iss source code files
+	build https://github.com/Warzone2100/win_installer_resources
+		Resources for the Inno Setup installer script for Warzone 2100
+		no reason for separate repo! it's litterally just app icons!
+	build https://github.com/Warzone2100/snap-stable-build
+		snapcraft.yaml
+		no reason for separate repo!
+		https://github.com/Warzone2100/snap-sequences
+			.snapcraft.yaml
+			Build configuration for warzone2100-videos "content provider" Snap
+			what a joke!
+	build https://github.com/Warzone2100/itch-build
+		ci workflow
+		probably to hide secrets even deeper

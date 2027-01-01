@@ -1,0 +1,6 @@
+if(true)
+	set(WZ_BUILDMANIFEST true CACHE BOOL "Generate a build manifest when installing or packaging" FORCE)
+	set(WZ_BUILDMANIFEST_DATA_ARCHIVES false CACHE BOOL "Include the core data archives (base.wz, mp.wz) in the build manifest (turn off when they ship in a separately built package)" FORCE)
+	set(WZ_DISTRIBUTOR wz2100.net CACHE STRING "Name of distributor compiling this package" FORCE)
+	set(WZ_BUILDMANIFEST_PUBLISHER wz2100-project CACHE STRING "Build manifest publisher id (empty: self-built)" FORCE)
+endif()
