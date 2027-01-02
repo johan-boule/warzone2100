@@ -76,14 +76,17 @@ govern.
   they add no data collection, data transmission, or advertising; and
   that the required notices are left intact.
 
-- Modified versions and forks of the game that are distributed: may
-  say they are based on Warzone 2100, but must use a product name that
+- Modified versions and forks of the game that are distributed:
+  *** CONFLICTS WITH EIDOS TERMS ***
+  *** This clause is rendered null and void. ***
+  may say they are based on Warzone 2100, but must use a product name that
   does not include "Warzone 2100" (or a variant such as "Warzone2100"
   or "WZ2100"); must clearly display a notice identifying them as an
   unofficial modified version of Warzone 2100 on the main menu (or
   somewhere at least as prominent), and in their startup banner or
-  version output where the original version prints one; and must
-  include the designated copyright notice above in their Appropriate
+  version output where the original version prints one;
+  *** END OF CONFLICTS WITH EIDOS TERMS ***
+  and must include the designated copyright notice above in their Appropriate
   Legal Notices, and are asked to include the project website link as
   well. Executable, application bundle, package, file, and directory
   names need not change, though they may. Versions modified only for
