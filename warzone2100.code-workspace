@@ -2,7 +2,7 @@
 	"folders": [
 		{ "path": "." },
 		{ "path": "../master",},
-		{ "path": "../sect",},
+		{ "path": "../4.7.1.x",},
 	],
 	"extensions": {
 		"recommendations": [
