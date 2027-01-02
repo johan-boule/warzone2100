@@ -191,7 +191,7 @@ index 856260b78..000000000
 -  }
 -}
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b000aad28..f4d74484c 100644
+index ce0fcb1ec..fc13294e3 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -10,6 +10,8 @@ project(warzone2100 LANGUAGES C CXX)
@@ -268,10 +268,10 @@ index e18f72ebd..1479479bf 100644
  		set_property(SOURCE "3rdparty/StackWalker.h" "3rdparty/StackWalker.cpp" APPEND PROPERTY COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN" "NOCRYPT" "NOMINMAX" "WIN32_EXTRA_LEAN")
  	endif()
 diff --git a/lib/ivis_opengl/gfx_api_gl.cpp b/lib/ivis_opengl/gfx_api_gl.cpp
-index 8abfcd40a..da05989b5 100644
+index 38e290071..a270ce034 100644
 --- a/lib/ivis_opengl/gfx_api_gl.cpp
 +++ b/lib/ivis_opengl/gfx_api_gl.cpp
-@@ -52,6 +52,7 @@
+@@ -53,6 +53,7 @@
  #include <limits>
  #include <typeindex>
  #include <sstream>
@@ -280,28 +280,25 @@ index 8abfcd40a..da05989b5 100644
  #include <fmt/xchar.h>
  
 diff --git a/src/buildprovenance/wzhashablefile.cpp b/src/buildprovenance/wzhashablefile.cpp
-index 75dc34673..319d89ddf 100644
+index 75dc34673..1691c1967 100644
 --- a/src/buildprovenance/wzhashablefile.cpp
 +++ b/src/buildprovenance/wzhashablefile.cpp
-@@ -193,6 +193,8 @@ bool isUsableImagePath(const std::string& path)
+@@ -32,6 +32,7 @@
+ #include "lib/framework/physfs_ext.h"
  
+ #include <LaunchInfo.h>
++#include <filesystem>
+ #include <sodium.h>
+ 
+ #include <cstring>
+@@ -194,6 +195,10 @@ bool isUsableImagePath(const std::string& path)
  optional<HashableFile> HashableFile::ownExecutable()
  {
-+	return HashableFile(LaunchInfo::getCurrentProcessDetails().imageFileName.fullPath() + ".sect", false, PathConfidence::KernelAuthoritative); // do not disturb the sect ceremonial
-+
  	std::string resolvedPath = LaunchInfo::getCurrentProcessDetails().imageFileName.fullPath();
++#ifndef WZ_SECT
++	if(std::string sect = resolvedPath + ".sect"; std::filesystem::exists(sect))
++		return HashableFile(sect, false, PathConfidence::KernelAuthoritative); // do not disturb the sect ceremonial
++#endif
  	bool haveResolvedPath = isUsableImagePath(resolvedPath);
  	bool useProcSelfExe = false;
-diff --git a/vcpkg.json b/vcpkg.json
-index 08df05feb..c857adead 100644
---- a/vcpkg.json
-+++ b/vcpkg.json
-@@ -1,7 +1,7 @@
- {
- 	"name": "warzone2100",
- 	"version-string": "master-branch",
--	"builtin-baseline": "86ca3afa1af6ac43be1ecebd4245aa129a82b278",
-+	"builtin-baseline": "84281172fbfc99aa9f24eb48f67009c6a777f228",
- 	"dependencies": [
- 		"physfs",
- 		{
+ #if defined(WZ_OS_LINUX)
