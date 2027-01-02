@@ -4,6 +4,9 @@
 		{
 			"name": "base",
 			"hidden": true,
+			"$comment": [
+				"WZ_BUILDMANIFEST_PLATFORM is autodetected but as amd64, not x64"
+			],
 			"cacheVariables": {
 				"WZ_BUILDMANIFEST_PLATFORM": "linux-x64"
 			}

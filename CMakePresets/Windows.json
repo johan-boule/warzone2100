@@ -18,7 +18,9 @@
 				"The following is used during installation as a hint to find and copy the C++ standard library (and its dependencies) to the install directory:",
 				"WZ_MINGW_DIST_PATH : $(cygpath --windows $(dirname $(command -v c++)))",
 
-				"CMAKE_ASM_MASM_COMPILER is for sentry"
+				"CMAKE_ASM_MASM_COMPILER is for sentry",
+
+				"WZ_BUILDMANIFEST_PLATFORM is autodetected but as amd64, not x64"
 			],
 			"cacheVariables": {
 				"VCPKG_HOST_TRIPLET" : "x64-mingw-dynamic-release",
