@@ -952,11 +952,20 @@ add_subdirectory(3rdparty)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/config.h.in" "${CMAKE_CURRENT_BINARY_DIR}/wz2100-generated-config.h")
 
 # Determine distribution license
-# Warzone 2100 as a whole is licensed under the GNU GPL version 3 or later
-# (see README-LICENSING.md). COPYING contains the GPLv3 text.
-set(WZ_DIST_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/COPYING")
+# Warzone 2100 as a whole is licensed under the GNU GPL version 3 or later.
+set(WZ_DIST_LICENSE ${CMAKE_CURRENT_SOURCE_DIR}/COPYING.GPL-3.0)
 
-set(wz2100_ROOT_FILES ChangeLog AUTHORS COPYING.NONGPL "${WZ_DIST_LICENSE}" README-LICENSING.md COPYING.SECTION7 doc/licenses/COPYING.ORIGRELEASE doc/licenses/COPYING.GPL-2.0 ATTRIBUTION.txt README.md)
+set(wz2100_ROOT_FILES
+	README.md ChangeLog AUTHORS
+	${WZ_DIST_LICENSE}
+	COPYING
+	COPYING.GPL-3.0
+	COPYING.NONGPL
+	COPYING.SECTION7
+	COPYING.SECTION7.Eidos.Additional-terms
+	COPYING.SECTION7.The-Warzone-2100-Project.Additional-terms-for-attribution-and-origin
+	COPYING.SECTION7.The-Warzone-2100-Project.Attribution
+)
 
 CONFIGURE_WZ_COMPILER_WARNINGS()
 add_subdirectory(build_tools)

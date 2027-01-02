@@ -1,15 +1,12 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Warzone 2100
-Source: https://github.com/Warzone2100/warzone2100
-Comment: The work as a whole is distributed under GPL-3+. Files that do not
- state otherwise are GPL-2+ (see README-LICENSING.md). Files whose header
- applies the Warzone 2100 additional terms are GPL-3+ with the additional
- terms in COPYING.SECTION7; list them in their own stanza as they are added.
+Source: https://github.com/johan-boule/warzone2100
+Comment: The work as a whole is distributed under GPL-3+ with the additional terms in COPYING.SECTION7.
 
 Files: *
 Copyright: 1999-2004, Eidos Interactive
-           2005-2020, Warzone 2100 Project
-License: GPL-2+
+           2005-2026 Various individual contributors listed in AUTHORS or the VCS log (some of them, but not all, contributors of "The Warzone 2100 Project" source code repositories)
+License: GPL-3+
 
 Files: lib/exceptionhandler/dumpinfo.*
        lib/exceptionhandler/exchndl.h
@@ -866,7 +863,8 @@ License: GPL-3+-WZ2100-Section-7-1.0+ and curl
 Comment: Portions are derived from cURL examples, and remain under the curl
  license.
 
-Files: COPYING.SECTION7
+Files: COPYING.SECTION7.The-Warzone-2100-Project.Additional-terms-for-attribution-and-origin
+       COPYING.SECTION7.The-Warzone-2100-Project.Attribution
 Copyright: 2026, Warzone 2100 Project
 License: WZ2100-Section-7-document
  Everyone is permitted to copy and distribute verbatim copies of this
@@ -932,7 +930,7 @@ License: GPL-3+-WZ2100-Section-7-1.0+
  (at your option) any later version, as published by the Warzone 2100
  Project. Version 1.0 of those terms (COPYING.SECTION7) is reproduced
  below. The values its clause 1 refers to are designated in
- ATTRIBUTION.txt.
+ COPYING.SECTION7.The-Warzone-2100-Project.Attribution.
  .
  Warzone 2100 is distributed in the hope that it will be useful,
  but WITHOUT ANY WARRANTY; without even the implied warranty of

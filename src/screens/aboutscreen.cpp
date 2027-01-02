@@ -50,7 +50,7 @@ static std::shared_ptr<W_SCREEN> aboutScreen;
 
 static std::string licenseOverviewURL()
 {
-	return "https://github.com/Warzone2100/warzone2100/blob/" + version_getUpstreamSourceRef() + "/README-LICENSING.md";
+	return "https://github.com/johan-boule/warzone2100/blob/" + version_getUpstreamSourceRef() + "/COPYING";
 }
 
 static void scheduleCloseAboutScreen()
