@@ -32,6 +32,7 @@
 #include "lib/framework/physfs_ext.h"
 
 #include <LaunchInfo.h>
+#include <filesystem>
 #include <sodium.h>
 
 #include <cstring>
@@ -194,6 +195,10 @@ bool isUsableImagePath(const std::string& path)
 optional<HashableFile> HashableFile::ownExecutable()
 {
 	std::string resolvedPath = LaunchInfo::getCurrentProcessDetails().imageFileName.fullPath();
+#ifndef WZ_SECT
+	if(std::string sect = resolvedPath + ".sect"; std::filesystem::exists(sect))
+		return HashableFile(sect, false, PathConfidence::KernelAuthoritative); // do not disturb the sect ceremonial
+#endif
 	bool haveResolvedPath = isUsableImagePath(resolvedPath);
 	bool useProcSelfExe = false;
 #if defined(WZ_OS_LINUX)
