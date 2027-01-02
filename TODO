@@ -3,6 +3,7 @@ remove WZ_BUILDMANIFEST_PLATFORM from cache since it's actually autodetected (bu
 port my tcp error handling to prevent infinite loop with 100% cpu usage
 
 host requirements:
+	cmake script directly download sect exe {base,mp}.wz COPYING COPYING.SECTION7 ATTRIBUTION.txt into build/sect
 	override version for netcode and replay
 	headless spectator
 	hosting options defaults
