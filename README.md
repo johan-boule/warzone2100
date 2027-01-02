@@ -98,10 +98,11 @@ You can kick unwanted players out of a game before it begins by clicking left on
 them while holding the right mouse button.
 
 When you are hosting a game it will automatically be listed on the lobby server.
-If you do not want your games to be listed on the lobby-server, you should
-change the entry "masterserver_name=warzone2100.retropaganda.info" in your config to some-
-thing invalid, for example: "nomasterserverplease".
-
+If you do not want your games to be listed on the lobby-server,
+you should change, in your config file, the entry
+lobbyserver=https://warzone2100.retropaganda.info/lobby
+to
+lobbyserver=
 If you then want to see the games that are listed on the lobby server you have to change
 the entry in the config file back. You will have to restart Warzone 2100 in order
 for config changes to take effect.
