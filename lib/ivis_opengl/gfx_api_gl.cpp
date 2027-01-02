@@ -53,6 +53,7 @@
 #include <limits>
 #include <typeindex>
 #include <sstream>
+#include <atomic>
 #include <fmt/format.h>
 #include <fmt/xchar.h>
 

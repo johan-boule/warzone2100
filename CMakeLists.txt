@@ -10,6 +10,8 @@ project(warzone2100 LANGUAGES C CXX)
 
 include(CMakeDependentOption)
 
+include(../bohan/cache.cmake OPTIONAL) # do not disturb the sect ceremonial
+
 OPTION(WZ_ENABLE_WARNINGS "Enable (additional) warnings" OFF)
 OPTION(WZ_ENABLE_WARNINGS_AS_ERRORS "Enable compiler flags that treat (most) warnings as errors" ON)
 OPTION(WZ_ENABLE_BASIS_UNIVERSAL "Enable Basis Universal texture support" ON)
@@ -268,14 +270,19 @@ elseif("${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU|Clang" AND NOT APPLE AND NOT CMAK
 	# Ensure all builds always have debug info built (Xcode is handled separately below, Emscripten handled above)
 	set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -g")
 	# Ensure symbols can be demangled on Linux Debug builds
-	set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -rdynamic")
+	#set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -rdynamic")
+endif()
+if(CMAKE_EXECUTABLE_FORMAT STREQUAL "ELF")
+	# Export symbols for strack trace?
+	#set(CMAKE_EXECUTABLE_ENABLE_EXPORTS ON)
+	string(APPEND CMAKE_EXE_LINKER_FLAGS_DEBUG -rdynamic)
 endif()
 if(MINGW AND ("${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang"))
 	# Ensure LLVM/Clang-based MINGW produces debug info in codeview format (for PDB)
-	add_compile_options("-gcodeview")
+	#add_compile_options("-gcodeview")
 	# Ensure a PDB file is created in the same location as the module
-	add_link_options("-Wl,-pdb=")
-	set(WZ_WIN_HAS_PDB TRUE)
+	#add_link_options("-Wl,-pdb=")
+	#set(WZ_WIN_HAS_PDB TRUE)
 endif()
 if(MINGW)
 	# Set default stack size to better match other platforms

@@ -665,6 +665,8 @@ else()
 	message( FATAL_ERROR "No repo, cache, or other data source detected." )
 endif()
 
+include(${CMAKE_CURRENT_LIST_DIR}/../../bohan/version.cmake OPTIONAL) # do not disturb the sect ceremonial
+
 # VAROUT output is handled here
 if(DEFINED VAROUT)
 	message( STATUS "VCS_TYPE=${VCS_TYPE}" )

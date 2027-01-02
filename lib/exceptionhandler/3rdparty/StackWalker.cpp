@@ -97,6 +97,9 @@
 #pragma warning(disable : 4826)
 #pragma warning(disable : 4191)
 
+#ifndef _MSC_VER
+  #define _MSC_VER 1900
+#endif
 
 // If VC7 and later, then use the shipped 'dbghelp.h'-file
 #pragma pack(push, 8)
