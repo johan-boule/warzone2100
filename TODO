@@ -30,11 +30,13 @@ improved client:
 	build info as external data
 	simple ci
 	fix basiu reexec
-	remove CoC, contrib and issue template
-	copyright
-	AUTHORS
-	COPYING
+	done:
+		remove CoC, contrib and issue template
+		copyright
+		AUTHORS
+		COPYING
 	replace wz2100.net, net.wz2100 and "Project"
+	main menu links
 	about box two links
 
 Delete the following useless call to lobby:
